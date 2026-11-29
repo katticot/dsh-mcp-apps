@@ -314,7 +314,14 @@ export class ServerToolManager {
   }
 
   evictServer(serverName: string): void {
-    this.taskStore?.removeServer(serverName)
+    if (this.taskStore) {
+      if (typeof this.taskStore.cancelServer === 'function') {
+        this.taskStore.cancelServer(serverName)
+      } else {
+        this.taskStore.removeServer(serverName)
+      }
+    }
+    this.sessionStore.evictServer?.(serverName)
     const serverDisposers = this.disposers.get(serverName)
     if (serverDisposers) {
       for (const [, dispose] of serverDisposers.entries()) {

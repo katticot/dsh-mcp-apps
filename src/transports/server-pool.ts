@@ -25,6 +25,8 @@ import {
   type ServerConfig,
 } from '../config'
 import type { ServerToolManager, UiToolDescriptor, ToolSummary } from '../tool-manager'
+import type { AppSessionStore } from '../session-store'
+import type { TaskStore } from '../task-store'
 import {
   resolveHumanInteractionTimeout,
   type ElicitationBroker,
@@ -32,7 +34,13 @@ import {
   type UrlElicitationRequest,
 } from '../elicitation-store'
 import { createStdioTransport, type ManagedStdio } from './subprocess'
-import { createRemoteTransport } from './remote'
+import {
+  createRemoteTransport,
+  createSsrfGuardedFetch,
+  probeRemoteServer,
+  validateRemoteUrlSyntax,
+  type ProbeRemoteServerResult,
+} from './remote'
 import { OAuthTokenStore } from './oauth-token-store'
 import { ClientCredentialsOAuthProvider, RemoteOAuthProvider } from './oauth-provider'
 
@@ -177,10 +185,15 @@ function expandSecretCandidates(secret: string): string[] {
  * verbatim.
  */
 function secretValuesFor(serverConfig: ServerConfig, extra: string[] = []): string[] {
+  const isUi = serverConfig.transport !== 'stdio' && serverConfig.source === 'ui'
   const dict = serverConfig.transport === 'stdio' ? serverConfig.env : serverConfig.headers
-  const values = Object.values(expandEnvVars(dict, process.env, new Set(serverConfig.allowedVars)))
+  const values = isUi
+    ? Object.values(dict ?? {})
+    : Object.values(expandEnvVars(dict, process.env, new Set(serverConfig.allowedVars)))
   if (serverConfig.transport !== 'stdio' && serverConfig.oauth && serverConfig.oauth !== true && serverConfig.oauth.clientSecret) {
-    const expandedSecret = expandEnvVars({ secret: serverConfig.oauth.clientSecret }, process.env, new Set(serverConfig.allowedVars)).secret
+    const expandedSecret = isUi
+      ? serverConfig.oauth.clientSecret
+      : expandEnvVars({ secret: serverConfig.oauth.clientSecret }, process.env, new Set(serverConfig.allowedVars)).secret
     if (expandedSecret) {
       values.push(expandedSecret)
       // client_credentials authenticates with HTTP Basic, so a token-endpoint
@@ -225,6 +238,8 @@ export interface ServerStatus {
   uiToolCount: number
   lastError?: string
   tools?: ToolSummary[]
+  source: 'yaml' | 'ui'
+  authKind: 'oauth' | 'm2m' | 'header' | 'none'
   oauth?: { state: 'unauthenticated' | 'authenticated' | 'expired'; grantType: 'authorization_code' | 'client_credentials' }
 }
 
@@ -279,12 +294,58 @@ export class ServerPool {
   /** Set when a connect attempt against an oauth-enabled server's stored tokens throws `UnauthorizedError`; cleared on a successful connect or fresh tokens. Never holds a token value. */
   private oauthNeedsAuth = new Map<string, boolean>()
   private elicitation?: ElicitationBroker
+  private sessionStore?: AppSessionStore
+  private taskStore?: TaskStore
+  private serverLocks = new Map<string, Promise<unknown>>()
+  private serverAbortControllers = new Map<string, AbortController>()
 
-  constructor(ctx: Context, config: Config, toolManager: ServerToolManager, elicitation?: ElicitationBroker) {
+  constructor(
+    ctx: Context,
+    config: Config,
+    toolManager: ServerToolManager,
+    elicitation?: ElicitationBroker,
+    sessionStore?: AppSessionStore,
+    taskStore?: TaskStore
+  ) {
     this.ctx = ctx
     this.config = config
     this.toolManager = toolManager
     this.elicitation = elicitation
+    this.sessionStore = sessionStore
+    this.taskStore = taskStore
+  }
+
+  private withServerLock<T>(serverName: string, fn: () => Promise<T>): Promise<T> {
+    const prior = this.serverLocks.get(serverName)
+    let run: Promise<T>
+    if (prior) {
+      run = prior.then(fn, fn)
+    } else {
+      try {
+        run = fn()
+      } catch (err) {
+        run = Promise.reject(err)
+      }
+    }
+    const tail = run.then(
+      () => { if (this.serverLocks.get(serverName) === tail) this.serverLocks.delete(serverName) },
+      () => { if (this.serverLocks.get(serverName) === tail) this.serverLocks.delete(serverName) }
+    )
+    this.serverLocks.set(serverName, tail)
+    return run
+  }
+
+  private abortServerInFlight(serverName: string): void {
+    const controller = this.serverAbortControllers.get(serverName)
+    if (controller) {
+      controller.abort()
+      this.serverAbortControllers.delete(serverName)
+    }
+    const timer = this.reconnectTimers.get(serverName)
+    if (timer) {
+      clearTimeout(timer)
+      this.reconnectTimers.delete(serverName)
+    }
   }
 
   private initialSyncPromise: Promise<void> | null = null
@@ -293,12 +354,17 @@ export class ServerPool {
     if (!this.initialSyncPromise) {
       this.initialSyncPromise = (async () => {
         const tasks = Object.entries(this.config.servers).map(async ([name, serverConfig]) => {
-          const task = (async () => {
+          const task = this.withServerLock(name, async () => {
+            const controller = new AbortController()
+            this.serverAbortControllers.set(name, controller)
+            const combinedSignal = AbortSignal.any([this.lifecycleController.signal, controller.signal])
             try {
-              if (this.lifecycleController.signal.aborted) return
-              await this.startServer(name, serverConfig, this.lifecycleController.signal)
+              if (combinedSignal.aborted) return
+              // Server may have been removed/replaced before lock was acquired
+              if (this.config.servers[name] !== serverConfig) return
+              await this.startServer(name, serverConfig, combinedSignal)
             } catch (err) {
-              if (!this.lifecycleController.signal.aborted) {
+              if (!combinedSignal.aborted) {
                 const rawMessage = formatErrorMessage(err)
                 const sanitized = sanitizeErrorMessage(rawMessage, secretValuesFor(serverConfig, this.oauthSecretCandidates(name)))
                 this.lastErrors.set(name, sanitized)
@@ -306,9 +372,12 @@ export class ServerPool {
                 this.scheduleReconnect(name)
               }
             } finally {
+              if (this.serverAbortControllers.get(name) === controller) {
+                this.serverAbortControllers.delete(name)
+              }
               this.startupTasks.delete(name)
             }
-          })()
+          })
           this.startupTasks.set(name, task)
           return task
         })
@@ -372,7 +441,10 @@ export class ServerPool {
         }
       }
 
-      const remote = createRemoteTransport(serverConfig, authProvider, this.lifecycleController.signal)
+      const transportSignal = signal && signal !== this.lifecycleController.signal
+        ? AbortSignal.any([this.lifecycleController.signal, signal])
+        : this.lifecycleController.signal
+      const remote = createRemoteTransport(serverConfig, authProvider, transportSignal)
       disposeTransport = () => remote.close()
       try {
         await client.connect(remote)
@@ -528,6 +600,15 @@ export class ServerPool {
   getStatusSnapshot(): ServerStatus[] {
     return Object.entries(this.config.servers).map(([name, serverConfig]) => {
       const { toolCount, uiToolCount } = this.toolManager.getToolCounts(name)
+      const source: 'yaml' | 'ui' = serverConfig.transport !== 'stdio' && serverConfig.source === 'ui' ? 'ui' : 'yaml'
+      let authKind: ServerStatus['authKind'] = 'none'
+      if (serverConfig.transport !== 'stdio') {
+        if (serverConfig.oauth) {
+          authKind = resolveOAuthGrantType(serverConfig.oauth) === 'client_credentials' ? 'm2m' : 'oauth'
+        } else if (serverConfig.headers && Object.keys(serverConfig.headers).length > 0) {
+          authKind = 'header'
+        }
+      }
       return {
         name,
         transport: serverConfig.transport,
@@ -536,6 +617,8 @@ export class ServerPool {
         uiToolCount,
         lastError: this.lastErrors.get(name),
         tools: this.toolManager.getToolSummaries(name),
+        source,
+        authKind,
         oauth: serverConfig.transport === 'stdio' || !serverConfig.oauth ? undefined : {
           state: !this.oauthTokenStore.getTokens(name)
             ? 'unauthenticated' as const
@@ -716,21 +799,32 @@ export class ServerPool {
       // prior reconnect or the initial startAll); don't start a second one.
       if (this.startupTasks.has(serverName)) return
 
-      const task = (async () => {
+      const task = this.withServerLock(serverName, async () => {
+        const latestConfig = this.config.servers[serverName]
+        if (!latestConfig || this.lifecycleController.signal.aborted) return
+        const controller = new AbortController()
+        this.serverAbortControllers.set(serverName, controller)
+        const combinedSignal = AbortSignal.any([this.lifecycleController.signal, controller.signal])
         try {
-          await this.startServer(serverName, serverConfig, this.lifecycleController.signal)
+          if (combinedSignal.aborted) return
+          await this.startServer(serverName, latestConfig, combinedSignal)
           this.reconnectAttempts.delete(serverName)
           this.lastErrors.delete(serverName)
         } catch (err) {
-          const rawMessage = formatErrorMessage(err)
-          const sanitized = sanitizeErrorMessage(rawMessage, secretValuesFor(serverConfig, this.oauthSecretCandidates(serverName)))
-          this.lastErrors.set(serverName, sanitized)
-          console.warn(`mcp-apps: reconnect attempt ${attempts + 1} failed for "${serverName}": ${sanitized}`)
-          this.scheduleReconnect(serverName)
+          if (!combinedSignal.aborted) {
+            const rawMessage = formatErrorMessage(err)
+            const sanitized = sanitizeErrorMessage(rawMessage, secretValuesFor(latestConfig, this.oauthSecretCandidates(serverName)))
+            this.lastErrors.set(serverName, sanitized)
+            console.warn(`mcp-apps: reconnect attempt ${attempts + 1} failed for "${serverName}": ${sanitized}`)
+            this.scheduleReconnect(serverName)
+          }
         } finally {
+          if (this.serverAbortControllers.get(serverName) === controller) {
+            this.serverAbortControllers.delete(serverName)
+          }
           this.startupTasks.delete(serverName)
         }
-      })()
+      })
       this.startupTasks.set(serverName, task)
       await task
     }, delay)
@@ -750,11 +844,14 @@ export class ServerPool {
     return this.getOrCreateAuthorizationCodeProvider(serverName, options)
   }
 
-  /** Expands `${VAR}` in a configured OAuth `clientSecret`, honouring the server's `allowedVars`. */
+  /** Expands `${VAR}` in a configured OAuth `clientSecret`, honouring the server's `allowedVars` (skipped for UI-managed servers). */
   private resolveOAuthOptions(serverName: string, options: true | OAuthOptions): OAuthOptions {
     if (options === true) return {}
     if (!options.clientSecret) return options
     const serverConfig = this.config.servers[serverName]
+    if (serverConfig?.transport !== 'stdio' && serverConfig?.source === 'ui') {
+      return options
+    }
     const allowed = new Set(serverConfig?.allowedVars)
     const expandedSecret = expandEnvVars({ secret: options.clientSecret }, process.env, allowed).secret
     return { ...options, clientSecret: expandedSecret }
@@ -784,7 +881,9 @@ export class ServerPool {
     }
     const serverConfig = this.config.servers[serverName]
     if (serverConfig && serverConfig.transport !== 'stdio' && serverConfig.oauth && serverConfig.oauth !== true && serverConfig.oauth.clientSecret) {
-      const expandedSecret = expandEnvVars({ secret: serverConfig.oauth.clientSecret }, process.env, new Set(serverConfig.allowedVars)).secret
+      const expandedSecret = serverConfig.source === 'ui'
+        ? serverConfig.oauth.clientSecret
+        : expandEnvVars({ secret: serverConfig.oauth.clientSecret }, process.env, new Set(serverConfig.allowedVars)).secret
       if (expandedSecret) {
         candidates.push(expandedSecret)
         const clientId = serverConfig.oauth.clientId
@@ -844,14 +943,19 @@ export class ServerPool {
 
     return this.withOAuthLock(serverName, async () => {
       const provider = this.getOrCreateAuthorizationCodeProvider(serverName, oauth)
+      const fetchFn = serverConfig.source === 'ui' ? createSsrfGuardedFetch(fetch) : undefined
 
-      const { authorizationServerUrl, authorizationServerMetadata, resourceMetadata } = await discoverOAuthServerInfo(serverConfig.url)
+      const { authorizationServerUrl, authorizationServerMetadata, resourceMetadata } = await discoverOAuthServerInfo(
+        serverConfig.url,
+        fetchFn ? { fetchFn } : undefined
+      )
 
       let clientInformation = await provider.clientInformation()
       if (!clientInformation) {
         clientInformation = await registerClient(authorizationServerUrl, {
           metadata: authorizationServerMetadata,
           clientMetadata: provider.clientMetadata,
+          ...(fetchFn ? { fetchFn } : {}),
         })
         await provider.saveClientInformation(clientInformation)
       }
@@ -866,6 +970,10 @@ export class ServerPool {
         state,
         resource: resourceMetadata ? new URL(resourceMetadata.resource) : undefined,
       })
+
+      if (serverConfig.source === 'ui') {
+        validateRemoteUrlSyntax(authorizationUrl.toString())
+      }
 
       this.oauthTokenStore.setPendingVerifier(serverName, state, codeVerifier)
       return authorizationUrl.toString()
@@ -897,7 +1005,11 @@ export class ServerPool {
       throw new Error(`No OAuth client registered for server "${serverName}"`)
     }
 
-    const { authorizationServerUrl, authorizationServerMetadata, resourceMetadata } = await discoverOAuthServerInfo(serverConfig.url)
+    const fetchFn = serverConfig.source === 'ui' ? createSsrfGuardedFetch(fetch) : undefined
+    const { authorizationServerUrl, authorizationServerMetadata, resourceMetadata } = await discoverOAuthServerInfo(
+      serverConfig.url,
+      fetchFn ? { fetchFn } : undefined
+    )
 
     const tokens = await exchangeAuthorization(authorizationServerUrl, {
       metadata: authorizationServerMetadata,
@@ -906,6 +1018,7 @@ export class ServerPool {
       codeVerifier: pending.codeVerifier,
       redirectUri: provider.redirectUrl,
       resource: resourceMetadata ? new URL(resourceMetadata.resource) : undefined,
+      ...(fetchFn ? { fetchFn } : {}),
     })
 
     await provider.saveTokens(tokens)
@@ -921,19 +1034,30 @@ export class ServerPool {
     const serverConfig = this.config.servers[serverName]
     if (!serverConfig) return
 
-    const task = (async () => {
+    const task = this.withServerLock(serverName, async () => {
+      const latestConfig = this.config.servers[serverName]
+      if (!latestConfig || this.lifecycleController.signal.aborted) return
+      const controller = new AbortController()
+      this.serverAbortControllers.set(serverName, controller)
+      const combinedSignal = AbortSignal.any([this.lifecycleController.signal, controller.signal])
       try {
-        await this.startServer(serverName, serverConfig, this.lifecycleController.signal)
+        if (combinedSignal.aborted) return
+        await this.startServer(serverName, latestConfig, combinedSignal)
         this.lastErrors.delete(serverName)
       } catch (err) {
-        const rawMessage = formatErrorMessage(err)
-        const sanitized = sanitizeErrorMessage(rawMessage, secretValuesFor(serverConfig, this.oauthSecretCandidates(serverName)))
-        this.lastErrors.set(serverName, sanitized)
-        console.warn(`mcp-apps: post-auth connect failed for "${serverName}": ${sanitized}`)
+        if (!combinedSignal.aborted) {
+          const rawMessage = formatErrorMessage(err)
+          const sanitized = sanitizeErrorMessage(rawMessage, secretValuesFor(latestConfig, this.oauthSecretCandidates(serverName)))
+          this.lastErrors.set(serverName, sanitized)
+          console.warn(`mcp-apps: post-auth connect failed for "${serverName}": ${sanitized}`)
+        }
       } finally {
+        if (this.serverAbortControllers.get(serverName) === controller) {
+          this.serverAbortControllers.delete(serverName)
+        }
         this.startupTasks.delete(serverName)
       }
-    })()
+    })
     this.startupTasks.set(serverName, task)
   }
 
@@ -942,11 +1066,32 @@ export class ServerPool {
    * Resets reconnect backoff counters and cancels any pending timer.
    */
   async retryServer(serverName: string): Promise<void> {
-    const serverConfig = this.config.servers[serverName]
-    if (!serverConfig) {
+    if (!this.config.servers[serverName]) {
       throw new Error(`Server "${serverName}" is not configured`)
     }
 
+    this.abortServerInFlight(serverName)
+    return this.withServerLock(serverName, async () => {
+      const serverConfig = this.config.servers[serverName]
+      if (!serverConfig) {
+        throw new Error(`Server "${serverName}" is not configured`)
+      }
+      this.reconnectAttempts.delete(serverName)
+      const controller = new AbortController()
+      this.serverAbortControllers.set(serverName, controller)
+      const combinedSignal = AbortSignal.any([this.lifecycleController.signal, controller.signal])
+      try {
+        if (combinedSignal.aborted) return
+        await this.startServer(serverName, serverConfig, combinedSignal)
+      } finally {
+        if (this.serverAbortControllers.get(serverName) === controller) {
+          this.serverAbortControllers.delete(serverName)
+        }
+      }
+    })
+  }
+
+  private async stopServerLocked(serverName: string): Promise<void> {
     const timer = this.reconnectTimers.get(serverName)
     if (timer) {
       clearTimeout(timer)
@@ -954,7 +1099,102 @@ export class ServerPool {
     }
     this.reconnectAttempts.delete(serverName)
 
-    await this.startServer(serverName, serverConfig, this.lifecycleController.signal)
+    const instance = this.servers.get(serverName)
+    if (instance) {
+      instance.client.onclose = undefined
+      this.servers.delete(serverName)
+      try {
+        await Promise.resolve(instance.client.close()).catch(() => void 0)
+        await Promise.resolve(instance.disposeTransport()).catch(() => void 0)
+      } catch (err) {
+        console.error(`mcp-apps: error closing server "${serverName}":`, err)
+      }
+    }
+
+    this.elicitation?.cancelServer(serverName)
+    this.toolManager.evictServer?.(serverName)
+    this.sessionStore?.evictServer(serverName)
+    this.taskStore?.cancelServer(serverName)
+    this.oauthProviders.delete(serverName)
+    this.clientCredentialsProviders.delete(serverName)
+    this.oauthNeedsAuth.delete(serverName)
+    this.lastErrors.delete(serverName)
+  }
+
+  /**
+   * Stops any active or in-flight connection for one server and evicts its
+   * tools, sessions, tasks, elicitations, and cached OAuth providers.
+   */
+  async stopServer(serverName: string): Promise<void> {
+    this.abortServerInFlight(serverName)
+    return this.withServerLock(serverName, () => this.stopServerLocked(serverName))
+  }
+
+  /** Clears persisted OAuth tokens/client info and cached OAuth providers for a server. */
+  clearOAuthState(serverName: string): void {
+    this.oauthTokenStore.clear(serverName)
+    this.oauthProviders.delete(serverName)
+    this.clientCredentialsProviders.delete(serverName)
+    this.oauthNeedsAuth.delete(serverName)
+  }
+
+  /**
+   * Hot-reloads a server with new configuration: aborts any in-flight startup,
+   * tears down the previous connection and cached state, updates config, and
+   * connects with the new config under the per-server lock.
+   */
+  async upsertServer(serverName: string, serverConfig: ServerConfig, options?: { clearOAuth?: boolean }): Promise<void> {
+    this.abortServerInFlight(serverName)
+    return this.withServerLock(serverName, async () => {
+      await this.stopServerLocked(serverName)
+      if (options?.clearOAuth) {
+        await this.withOAuthLock(serverName, async () => {
+          this.clearOAuthState(serverName)
+        })
+      }
+      this.config.servers[serverName] = serverConfig
+      if (this.lifecycleController.signal.aborted) return
+
+      const controller = new AbortController()
+      this.serverAbortControllers.set(serverName, controller)
+      const combinedSignal = AbortSignal.any([this.lifecycleController.signal, controller.signal])
+      try {
+        await this.startServer(serverName, serverConfig, combinedSignal)
+      } catch (err) {
+        if (!combinedSignal.aborted) {
+          const rawMessage = formatErrorMessage(err)
+          const sanitized = sanitizeErrorMessage(rawMessage, secretValuesFor(serverConfig, this.oauthSecretCandidates(serverName)))
+          this.lastErrors.set(serverName, sanitized)
+          console.warn(`mcp-apps: failed to connect to server "${serverName}": ${sanitized}`)
+          this.scheduleReconnect(serverName)
+        }
+      } finally {
+        if (this.serverAbortControllers.get(serverName) === controller) {
+          this.serverAbortControllers.delete(serverName)
+        }
+      }
+    })
+  }
+
+  /**
+   * Hot-removes a server: stops any active or in-flight connection, evicts
+   * all state, deletes it from the active config, and clears OAuth state.
+   */
+  async removeServer(serverName: string): Promise<void> {
+    this.abortServerInFlight(serverName)
+    return this.withServerLock(serverName, async () => {
+      await this.stopServerLocked(serverName)
+      delete this.config.servers[serverName]
+      this.clearOAuthState(serverName)
+    })
+  }
+
+  /** Probes a remote MCP endpoint to detect transport and auth requirements. */
+  probeServer(url: string, signal?: AbortSignal): Promise<ProbeRemoteServerResult> {
+    return probeRemoteServer(url, {
+      signal,
+      hasExternalUrl: Boolean(this.config.externalUrl),
+    })
   }
 
   /**
@@ -967,55 +1207,43 @@ export class ServerPool {
       throw new Error(`Server "${serverName}" is not configured for OAuth`)
     }
 
-    return this.withOAuthLock(serverName, async () => {
-      const timer = this.reconnectTimers.get(serverName)
-      if (timer) {
-        clearTimeout(timer)
-        this.reconnectTimers.delete(serverName)
-      }
-      this.reconnectAttempts.delete(serverName)
-
-      const instance = this.servers.get(serverName)
-      if (instance) {
-        instance.client.onclose = undefined
-        this.servers.delete(serverName)
-        this.elicitation?.cancelServer(serverName)
-        this.toolManager.evictServer(serverName)
-        try {
-          await instance.client.close().catch(() => void 0)
-          await instance.disposeTransport().catch(() => void 0)
-        } catch (err) {
-          console.error(`mcp-apps: error closing server "${serverName}" on disconnect:`, err)
-        }
-      }
-
+    this.abortServerInFlight(serverName)
+    return this.withServerLock(serverName, () => this.withOAuthLock(serverName, async () => {
+      await this.stopServerLocked(serverName)
       this.oauthTokenStore.clear(serverName)
-      this.oauthProviders.delete(serverName)
-      this.clientCredentialsProviders.delete(serverName)
-      this.oauthNeedsAuth.delete(serverName)
-      this.lastErrors.delete(serverName)
-    })
+    }))
   }
 
   async stopAll(): Promise<void> {
     this.lifecycleController.abort()
+    for (const controller of this.serverAbortControllers.values()) {
+      controller.abort()
+    }
+    this.serverAbortControllers.clear()
     for (const timer of this.reconnectTimers.values()) {
       clearTimeout(timer)
     }
     this.reconnectTimers.clear()
     this.reconnectAttempts.clear()
 
-    await Promise.allSettled(Array.from(this.startupTasks.values()))
+    await Promise.allSettled([
+      ...this.startupTasks.values(),
+      ...this.serverLocks.values(),
+      ...this.oauthLocks.values(),
+    ])
 
     for (const [name, instance] of this.servers.entries()) {
+      instance.client.onclose = undefined
       this.elicitation?.cancelServer(name)
       try {
-        await instance.client.close().catch(() => void 0)
-        await instance.disposeTransport().catch(() => void 0)
+        await Promise.resolve(instance.client.close()).catch(() => void 0)
+        await Promise.resolve(instance.disposeTransport()).catch(() => void 0)
       } catch (err) {
         console.error(`mcp-apps: error stopping server "${name}":`, err)
       }
-      this.toolManager.evictServer(name)
+      this.toolManager.evictServer?.(name)
+      this.sessionStore?.evictServer(name)
+      this.taskStore?.cancelServer(name)
     }
     this.servers.clear()
   }

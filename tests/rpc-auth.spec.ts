@@ -568,14 +568,14 @@ describe('RPC tools/call Authorization and Lifecycle', () => {
 
   it('serves servers/status without a session token and never leaks command/args/env/headers/url', async () => {
     const statusSpy = vi.spyOn(ServerPool.prototype, 'getStatusSnapshot').mockReturnValue([
-      { name: 'analytics', transport: 'stdio', connected: true, toolCount: 2, uiToolCount: 1 },
+      { name: 'analytics', transport: 'stdio', connected: true, toolCount: 2, uiToolCount: 1, source: 'yaml', authKind: 'none' },
     ])
 
     const res = await rpcHandler('servers/status', {})
     expect(res).toEqual({
       ok: true,
       value: [
-        { name: 'analytics', transport: 'stdio', connected: true, toolCount: 2, uiToolCount: 1 },
+        { name: 'analytics', transport: 'stdio', connected: true, toolCount: 2, uiToolCount: 1, source: 'yaml', authKind: 'none' },
       ],
     })
     expect(statusSpy).toHaveBeenCalled()

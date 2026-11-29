@@ -1,11 +1,11 @@
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { getDshDataDir } from '../server-config-store'
 
-/** Resolved lazily (not at module load) so tests can point `homedir()` elsewhere before the first call. */
+/** Resolved lazily (not at module load) so tests can point `DSH_HOME` or `homedir()` elsewhere before the first call. */
 function oauthDir(): string {
-  return join(homedir(), '.dsh', 'mcp-apps', 'oauth')
+  return join(getDshDataDir(), 'mcp-apps', 'oauth')
 }
 
 /** A pending PKCE authorize attempt's verifier is dropped once older than this. */

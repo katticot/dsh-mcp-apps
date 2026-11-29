@@ -145,6 +145,11 @@ export class TaskStore {
     if (removed) this.emitChanged()
   }
 
+  /** Alias for `removeServer`: drops all tracked tasks when a server is stopped or hot-reloaded. */
+  cancelServer(serverName: string): void {
+    this.removeServer(serverName)
+  }
+
   /** Sanitized view of every active task, oldest first. */
   list(): ActiveTaskSnapshot[] {
     return [...this.tasks.values()]

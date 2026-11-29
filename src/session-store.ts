@@ -101,6 +101,17 @@ export class AppSessionStore {
     return this.sessions.delete(token)
   }
 
+  evictServer(serverName: string): number {
+    let removed = 0
+    for (const [token, session] of this.sessions.entries()) {
+      if (session.serverName === serverName) {
+        this.sessions.delete(token)
+        removed++
+      }
+    }
+    return removed
+  }
+
   prune(): void {
     const now = Date.now()
     for (const [token, session] of this.sessions.entries()) {

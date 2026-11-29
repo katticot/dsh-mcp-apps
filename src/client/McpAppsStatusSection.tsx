@@ -29,6 +29,9 @@ export interface ActiveTask {
   cancellable: boolean
 }
 
+export type ServerSource = 'yaml' | 'ui'
+export type AuthKind = 'oauth' | 'm2m' | 'header' | 'none'
+
 export interface ServerStatus {
   name: string
   transport: string
@@ -37,6 +40,8 @@ export interface ServerStatus {
   uiToolCount: number
   lastError?: string
   tools?: ToolSummary[]
+  source?: ServerSource
+  authKind?: AuthKind
   oauth?: { state: OAuthState; grantType?: OAuthGrantType }
 }
 
@@ -53,7 +58,7 @@ const VALID_TASK_STATUSES = new Set<TaskStatus>(['working', 'input_required', 'c
 /** How often the status section re-reads server/task state while it is mounted. */
 const STATUS_POLL_INTERVAL_MS = 5000
 
-function parseActiveTask(value: unknown): ActiveTask | null {
+export function parseActiveTask(value: unknown): ActiveTask | null {
   if (typeof value !== 'object' || value === null) return null
   const item = value as Record<string, unknown>
   if (
@@ -109,7 +114,7 @@ function parseToolSummary(value: unknown): ToolSummary | null {
   }
 }
 
-function parseServerStatus(value: unknown): ServerStatus | null {
+export function parseServerStatus(value: unknown): ServerStatus | null {
   if (typeof value !== 'object' || value === null) return null
   const item = value as Record<string, unknown>
   if (
@@ -128,6 +133,10 @@ function parseServerStatus(value: unknown): ServerStatus | null {
     ? item.tools.map(parseToolSummary).filter((t): t is ToolSummary => t !== null)
     : undefined
   const oauth = item.oauth !== undefined ? parseOAuthStatus(item.oauth) ?? undefined : undefined
+  const source: ServerSource | undefined = item.source === 'ui' || item.source === 'yaml' ? item.source : undefined
+  const authKind: AuthKind | undefined = (
+    item.authKind === 'oauth' || item.authKind === 'm2m' || item.authKind === 'header' || item.authKind === 'none'
+  ) ? item.authKind : undefined
   return {
     name: item.name,
     transport: item.transport,
@@ -136,11 +145,13 @@ function parseServerStatus(value: unknown): ServerStatus | null {
     uiToolCount: item.uiToolCount,
     lastError: typeof item.lastError === 'string' ? item.lastError : undefined,
     tools,
+    source,
+    authKind,
     oauth,
   }
 }
 
-const VISIBILITY_GROUPS: { key: ToolVisibility; label: string }[] = [
+export const VISIBILITY_GROUPS: { key: ToolVisibility; label: string }[] = [
   { key: 'model', label: 'Model' },
   { key: 'app', label: 'App-only' },
   { key: 'both', label: 'Both' },
@@ -326,7 +337,7 @@ function SkeletonRow() {
 }
 
 /** Splits `text` around the first case-insensitive occurrence of `needle`, highlighting the match. Plain substring search (indexOf/slice) — never a user-supplied RegExp — so pathological filter input can't cause catastrophic backtracking. */
-function highlightMatch(text: string, needle: string): React.ReactNode {
+export function highlightMatch(text: string, needle: string): React.ReactNode {
   const trimmed = needle.trim()
   if (trimmed === '') return text
   const idx = text.toLowerCase().indexOf(trimmed.toLowerCase())
