@@ -276,6 +276,20 @@ describe('ConnectorsPage & AddConnectorModal', () => {
     expect(blocked.getAttribute('aria-disabled')).toBe('true')
     expect(blocked.getAttribute('title')).toContain('cordis.patch.yml')
 
+    // Roving keyboard order still reaches it and wraps past it.
+    const menuEl = container!.querySelector('[data-mcp-apps-menu="imported"]') as HTMLDivElement
+    const menuItems = Array.from(menuEl.querySelectorAll<HTMLElement>('[role="menuitem"]'))
+    const editItem = menuItems.find(el => el.textContent === 'Edit')!
+    await act(async () => {
+      editItem.focus()
+      menuEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+    })
+    expect(document.activeElement).toBe(blocked)
+    await act(async () => {
+      menuEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }))
+    })
+    expect(document.activeElement).toBe(blocked)
+
     await act(async () => {
       blocked.click()
       await Promise.resolve()
@@ -283,10 +297,79 @@ describe('ConnectorsPage & AddConnectorModal', () => {
 
     // Clicking explains the blocker instead of removing anything.
     const dialog = container!.querySelector('[data-mcp-apps-delete-modal]')!
-    expect(dialog.textContent).toContain('cordis.patch.yml entry stays')
+    expect(dialog.textContent).toContain('cannot be removed here')
+    expect(dialog.textContent).toContain('Delete its cordis.patch.yml entry')
     const confirm = Array.from(dialog.querySelectorAll('button')).find(b => b.textContent === 'Remove') as HTMLButtonElement
     expect(confirm.disabled).toBe(true)
     expect(call).not.toHaveBeenCalledWith('/api', 'mcp-apps/servers/remove', expect.anything())
+  })
+
+  it('drops a header deleted in header mode when switching to an OAuth mode', async () => {
+    const call = vi.fn(async (_: string, endpoint: string): Promise<any> => {
+      if (endpoint === 'mcp-apps/servers/status') {
+        return {
+          ok: true as const,
+          value: [{
+            name: 'mixed',
+            transport: 'streamable-http',
+            connected: false,
+            toolCount: 0,
+            uiToolCount: 0,
+            source: 'ui',
+            authKind: 'header',
+          }],
+        }
+      }
+      if (endpoint === 'mcp-apps/servers/config') {
+        return {
+          ok: true as const,
+          value: [{
+            name: 'mixed',
+            transport: 'streamable-http',
+            url: 'https://mcp.example.com/mcp',
+            headers: { Authorization: '', 'X-Api-Key': '' },
+            secretKeys: ['Authorization', 'X-Api-Key'],
+            allowAppToolCalls: 'deny',
+            enableTasks: false,
+            hasExternalUrl: true,
+          }],
+        }
+      }
+      if (endpoint === 'mcp-apps/servers/upsert') return { ok: true as const, value: { server: {} } }
+      return { ok: true as const, value: [] }
+    })
+    await renderPage(call)
+
+    await act(async () => {
+      ;(container!.querySelector('[data-mcp-apps-menu-trigger="mixed"]') as HTMLButtonElement).click()
+    })
+    await act(async () => {
+      Array.from(container!.querySelectorAll<HTMLButtonElement>('[data-mcp-apps-menu="mixed"] button'))
+        .find(b => b.textContent === 'Edit')!
+        .click()
+    })
+
+    const modal = container!.querySelector('[data-mcp-apps-connector-modal]')!
+    // Delete the X-Api-Key row in header mode...
+    await act(async () => {
+      ;(modal.querySelector('[aria-label="Remove header X-Api-Key"]') as HTMLButtonElement).click()
+    })
+    // ...then switch to an OAuth mode: the deleted headermust not come back.
+    await act(async () => {
+      setInputValue(modal.querySelector('#dsh-mcp-connector-auth') as HTMLSelectElement, 'oauth-dcr')
+    })
+    expect(modal.querySelector('[data-mcp-apps-stored-headers]')?.textContent).toContain('will be removed')
+
+    await act(async () => {
+      Array.from(modal.querySelectorAll('button')).find(b => b.textContent === 'Save')!.click()
+      await Promise.resolve()
+    })
+
+    const upsertCall = call.mock.calls.find(c => c[1] === 'mcp-apps/servers/upsert') as unknown as [string, string, any] | undefined
+    const payload = upsertCall![2]
+    expect(payload.headers).toEqual({ Authorization: '' })
+    expect(payload.preserveHeaderKeys).toEqual(['Authorization'])
+    expect(JSON.stringify(payload)).not.toContain('X-Api-Key')
   })
 
   it('saves a dynamic-registration connector directly when the host has externalUrl', async () => {

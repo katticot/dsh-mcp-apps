@@ -340,6 +340,34 @@ describe('Server Management, Probe, SSRF & Hot-Reload', () => {
       expect((await call('servers/import-yaml', { name: 'nope' })).ok).toBe(false)
     })
 
+    it('preserves only the stored headers named in preserveHeaderKeys', async () => {
+      vi.spyOn(ServerPool.prototype, 'startAll').mockResolvedValue(undefined)
+      vi.spyOn(ServerPool.prototype, 'stopAll').mockResolvedValue(undefined)
+      vi.spyOn(ServerPool.prototype, 'upsertServer').mockResolvedValue(undefined as any)
+      const { call } = makeRpcHarness()
+      const store = new ServerConfigStore()
+
+      await call('servers/upsert', {
+        name: 'multi',
+        transport: 'streamable-http',
+        url: 'https://mcp.example.com/mcp',
+        headers: { Authorization: 'Bearer aaa', 'X-Api-Key': 'bbb' },
+      })
+      expect(store.get('multi')?.headers).toEqual({ Authorization: 'Bearer aaa', 'X-Api-Key': 'bbb' })
+
+      // Both keys arrive masked-empty, but only one is preserved: the other is
+      // the "drop this stored header" case, and a gate that ignored the list
+      // would silently put it back.
+      await call('servers/upsert', {
+        name: 'multi',
+        transport: 'streamable-http',
+        url: 'https://mcp.example.com/mcp',
+        headers: { Authorization: '', 'X-Api-Key': '' },
+        preserveHeaderKeys: ['Authorization'],
+      })
+      expect(store.get('multi')?.headers).toEqual({ Authorization: 'Bearer aaa' })
+    })
+
     it('reports yamlDefined so the UI never offers a removal the host refuses', async () => {
       vi.spyOn(ServerPool.prototype, 'startAll').mockResolvedValue(undefined)
       vi.spyOn(ServerPool.prototype, 'stopAll').mockResolvedValue(undefined)

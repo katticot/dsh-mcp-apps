@@ -479,7 +479,7 @@ function DeleteConfirmDialog({
         </h3>
         <p style={{ margin: '0 0 14px 0', fontSize: 12, color: 'var(--dsw-alias-label-secondary, #4b5563)', lineHeight: 1.45 }}>
           {yamlDefined
-            ? 'This disconnects the server, removes its saved configuration, and clears stored OAuth tokens. The cordis.patch.yml entry stays, so delete that entry too or the server returns as a YAML server on the next start.'
+            ? 'This connector is also defined in cordis.patch.yml, so it cannot be removed here: deleting only the UI copy would bring it back as a YAML server on the next start. Delete its cordis.patch.yml entry, then remove it.'
             : 'This will disconnect the server, remove its saved configuration, and clear any stored OAuth tokens.'}
         </p>
         {error ? (
