@@ -59,13 +59,21 @@ describe('client plugin discovery and tool view registration', () => {
     vi.restoreAllMocks()
   })
 
-  it('registers the plugins.detail.section status entry with the required list-slot id', async () => {
+  it('registers plugins.bundle.config and plugins.tab MCP Servers entries', async () => {
     const call = vi.fn(async () => ({ ok: true as const, value: [] }))
     const fixture = makeContext(call)
     const dispose = apply(fixture.context as never)
 
     expect(fixture.register).toHaveBeenCalledWith(
-      expect.objectContaining({ name: 'plugins.detail.section', id: expect.any(String) }),
+      expect.objectContaining({ name: 'plugins.bundle.config', key: 'dsh-mcp-apps' }),
+      expect.any(Function),
+    )
+    expect(fixture.register).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'plugins.tab', id: 'mcp-apps-servers', label: 'MCP Servers', order: 50 }),
+      expect.any(Function),
+    )
+    expect(fixture.register).not.toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'plugins.detail.section' }),
       expect.any(Function),
     )
     dispose()
@@ -80,10 +88,10 @@ describe('client plugin discovery and tool view registration', () => {
     await vi.advanceTimersByTimeAsync(15_000)
 
     expect(call).toHaveBeenCalledTimes(4)
-    // +2 for the always-on, synchronous registrations made during `apply()`
-    // (`plugins.detail.section` status section and the `shell.overlay`
-    // elicitation prompt) alongside the discovered tool view.
-    expect(fixture.register).toHaveBeenCalledTimes(3)
+    // +3 for the always-on, synchronous registrations made during `apply()`
+    // (`plugins.bundle.config`, `plugins.tab`, and `shell.overlay`)
+    // alongside the discovered tool view.
+    expect(fixture.register).toHaveBeenCalledTimes(4)
     dispose()
   })
 
@@ -94,19 +102,19 @@ describe('client plugin discovery and tool view registration', () => {
       .mockResolvedValueOnce({ ok: true, value: [] })
     const fixture = makeContext(call)
     const dispose = apply(fixture.context as never)
-    // Baseline 2 is the always-on, synchronous registrations made during
-    // `apply()` (`plugins.detail.section` status section and `shell.overlay`
-    // elicitation prompt); the tool view adds the 3rd.
-    await vi.waitFor(() => expect(fixture.register).toHaveBeenCalledTimes(3))
+    // Baseline 3 is the always-on, synchronous registrations made during
+    // `apply()` (`plugins.bundle.config`, `plugins.tab`, and `shell.overlay`);
+    // the tool view adds the 4th.
+    await vi.waitFor(() => expect(fixture.register).toHaveBeenCalledTimes(4))
 
     fixture.reconnect()
-    await vi.waitFor(() => expect(fixture.register).toHaveBeenCalledTimes(4))
+    await vi.waitFor(() => expect(fixture.register).toHaveBeenCalledTimes(5))
 
     expect(fixture.components.get('analytics_render_chart')).toBeDefined()
 
     fixture.reconnect()
     await vi.waitFor(() => expect(fixture.components.has('analytics_render_chart')).toBe(false))
-    expect(fixture.register).toHaveBeenCalledTimes(4)
+    expect(fixture.register).toHaveBeenCalledTimes(5)
     dispose()
   })
 
@@ -123,8 +131,8 @@ describe('client plugin discovery and tool view registration', () => {
     expect(call).toHaveBeenCalledTimes(1)
 
     resolveFirst({ ok: true, value: [] })
-    await vi.waitFor(() => expect(fixture.register).toHaveBeenCalledTimes(2))
-    // Baseline 2 is the always-on registrations made during `apply()`; no
+    await vi.waitFor(() => expect(fixture.register).toHaveBeenCalledTimes(3))
+    // Baseline 3 is the always-on registrations made during `apply()`; no
     // tool view was registered here since the resolved list was empty.
     expect(call).toHaveBeenCalledTimes(2)
     dispose()
@@ -146,10 +154,9 @@ describe('client plugin discovery and tool view registration', () => {
 
     expect(call).toHaveBeenCalledTimes(1)
     // The only register() calls are the always-on, synchronous registrations
-    // made during `apply()` (`plugins.detail.section` status section and
-    // `shell.overlay` elicitation prompt); the late-settling tool discovery
-    // must not add another.
-    expect(fixture.register).toHaveBeenCalledTimes(2)
+    // made during `apply()` (`plugins.bundle.config`, `plugins.tab`, and
+    // `shell.overlay`); the late-settling tool discovery must not add another.
+    expect(fixture.register).toHaveBeenCalledTimes(3)
     expect(fixture.components.has('analytics_render_chart')).toBe(false)
   })
 

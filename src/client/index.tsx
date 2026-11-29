@@ -3,38 +3,19 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client'
 import { McpAppToolView, type UiToolInfo } from './McpAppToolView'
-import { McpAppsStatusSection } from './McpAppsStatusSection'
+import { ConnectorsPage } from './ConnectorsPage'
 import { ElicitationOverlay } from './ElicitationOverlay'
 
 export const inject = ['connection', 'slots']
 
 /**
- * npm package name, as `PluginPackageRef.name` reports it on a bundle's
- * `plugins.detail.section` subject (see `package.json#name`). Deliberately
- * NOT the cordis plugin id exported as `name` from `../index` ("mcp-apps") —
- * the plugin manager keys bundles by npm package name, not by the cordis
- * service name a package happens to register.
+ * npm package name, as `plugins.bundle.config` keys bundles by npm package name
+ * (`package.json#name`). Deliberately NOT the cordis plugin id exported as `name`
+ * from `../index` ("mcp-apps").
  */
 const PLUGIN_PACKAGE_NAME = 'dsh-mcp-apps'
 
 export type ToolViewSlotProps = ToolCallViewProps
-
-/**
- * Structural mirror of `PluginsSubject` from
- * `@deepseek-ai/dsh-client-ui-plugin-manager`'s `plugins.detail.section` slot
- * contract: what a bundle/row/official-plugin detail page is about. Kept
- * local (rather than importing the package) so this plugin has no hard
- * version dependency on the plugin manager's types — see the plan notes on
- * avoiding version churn against a fast-moving optional peer.
- */
-type PluginsDetailSubject =
-  | { kind: 'bundle'; pkg: { name: string } }
-  | { kind: 'row'; pkg: { name: string }; row: unknown }
-  | { kind: 'item'; id: string }
-
-interface PluginDetailSectionProps {
-  subject: PluginsDetailSubject
-}
 
 interface ClientSlots {
   inject: (name: string, callback: () => () => void) => () => void
@@ -141,24 +122,24 @@ export function apply(ctx: ClientContext) {
     void syncTools()
   }, DISCOVERY_INTERVAL_MS)
 
-  // Read-only server status section on this plugin's own bundle detail page.
-  // `plugins.detail.section` is declared by the optional
-  // `@deepseek-ai/dsh-client-ui-plugin-manager` peer (deliberately NOT listed
-  // in this package's `dsh.client.inject` — see package.json). `slots.inject`
-  // never throws for an undeclared slot: it defers via a declaration
-  // subscription and simply never fires the callback if the slot is never
-  // declared (plugin manager not installed), so this needs no guard — same
-  // as the tool-view registration above.
+  // MCP Servers management UI on this plugin's own bundle detail page (renders
+  // right above Components & Source via `plugins.bundle.config`).
   ctx.effect(() => {
-    return ctx.slots.inject('plugins.detail.section', () => {
-      return ctx.slots.register({ name: 'plugins.detail.section', id: 'mcp-apps-status', order: 0 }, (props: PluginDetailSectionProps) => {
-        if (props.subject.kind !== 'bundle' || props.subject.pkg.name !== PLUGIN_PACKAGE_NAME) {
-          return null
-        }
-        return <McpAppsStatusSection connection={connection} on={ctx.on} />
-      })
+    return ctx.slots.inject('plugins.bundle.config', () => {
+      return ctx.slots.register({ name: 'plugins.bundle.config', key: PLUGIN_PACKAGE_NAME }, () => (
+        <ConnectorsPage connection={connection} on={ctx.on} />
+      ))
     })
-  }, 'mcp-apps: plugins.detail.section')
+  }, 'mcp-apps: plugins.bundle.config')
+
+  // Top-level MCP Servers management tab (`plugins.tab`).
+  ctx.effect(() => {
+    return ctx.slots.inject('plugins.tab', () => {
+      return ctx.slots.register({ name: 'plugins.tab', id: 'mcp-apps-servers', label: 'MCP Servers', order: 50 }, () => (
+        <ConnectorsPage connection={connection} on={ctx.on} showPluginAttribution />
+      ))
+    })
+  }, 'mcp-apps: plugins.tab')
 
   // Host-wide elicitation prompt. `shell.overlay` is declared by DSH's shell,
   // not by a package this plugin depends on, so `slots.inject` simply never
