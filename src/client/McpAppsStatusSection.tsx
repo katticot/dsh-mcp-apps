@@ -41,6 +41,8 @@ export interface ServerStatus {
   lastError?: string
   tools?: ToolSummary[]
   source?: ServerSource
+  /** YAML servers only: `null` = can be imported into the UI, a string = why it must stay in cordis.patch.yml. */
+  yamlImportBlocker?: string | null
   authKind?: AuthKind
   oauth?: { state: OAuthState; grantType?: OAuthGrantType }
 }
@@ -146,6 +148,9 @@ export function parseServerStatus(value: unknown): ServerStatus | null {
     lastError: typeof item.lastError === 'string' ? item.lastError : undefined,
     tools,
     source,
+    ...(item.yamlImportBlocker === null || typeof item.yamlImportBlocker === 'string'
+      ? { yamlImportBlocker: item.yamlImportBlocker }
+      : {}),
     authKind,
     oauth,
   }

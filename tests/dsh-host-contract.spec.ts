@@ -35,7 +35,7 @@ describe('DSH host contracts', () => {
     const stopAll = vi.spyOn(ServerPool.prototype, 'stopAll').mockResolvedValue(undefined)
     apply(ctx as any, config)
 
-    expect(register).toHaveBeenCalledTimes(19)
+    expect(register).toHaveBeenCalledTimes(20)
     expect(routes.has('/api/mcp-apps/tools/list-ui')).toBe(true)
     expect(routes.has('/api/mcp-apps/servers/probe')).toBe(true)
     expect(routes.get('/api/mcp-apps/servers/probe')!.methods).toEqual(['POST'])
@@ -43,6 +43,8 @@ describe('DSH host contracts', () => {
     expect(routes.get('/api/mcp-apps/servers/config')!.methods).toEqual(['POST'])
     expect(routes.has('/api/mcp-apps/servers/upsert')).toBe(true)
     expect(routes.get('/api/mcp-apps/servers/upsert')!.methods).toEqual(['POST'])
+    expect(routes.has('/api/mcp-apps/servers/import-yaml')).toBe(true)
+    expect(routes.get('/api/mcp-apps/servers/import-yaml')!.methods).toEqual(['POST'])
     expect(routes.has('/api/mcp-apps/servers/remove')).toBe(true)
     expect(routes.get('/api/mcp-apps/servers/remove')!.methods).toEqual(['POST'])
     expect(routes.has('/api/mcp-apps/oauth/authorize')).toBe(true)

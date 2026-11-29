@@ -593,6 +593,8 @@ function ConnectorRow({
   }
 
   const isUiSource = server.source === 'ui'
+  const canImport = server.source === 'yaml' && server.yamlImportBlocker === null
+  const importBlocker = server.source === 'yaml' && typeof server.yamlImportBlocker === 'string' ? server.yamlImportBlocker : null
   const isRemote = server.transport === 'sse' || server.transport === 'streamable-http'
   const requiresInteractiveAuth = Boolean(
     server.oauth && server.oauth.state !== 'authenticated' && server.oauth.grantType !== 'client_credentials'
@@ -617,6 +619,20 @@ function ConnectorRow({
       setActionError(err instanceof Error ? err.message : String(err))
     } finally {
       setConnecting(false)
+    }
+  }
+
+  const handleImport = async () => {
+    setActionError(null)
+    try {
+      const res = await connection.rpc.call('/api', 'mcp-apps/servers/import-yaml', { name: server.name })
+      if (!res.ok) {
+        setActionError(res.error.message)
+        return
+      }
+      onRefresh()
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err))
     }
   }
 
@@ -697,8 +713,8 @@ function ConnectorRow({
         {/* Column 2: Type */}
         <div role="cell" style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
           <span>{isRemote ? 'Web' : 'Local'}</span>
-          <span style={isUiSource ? CUSTOM_PILL_STYLE : YAML_PILL_STYLE}>
-            {isUiSource ? 'Custom' : 'YAML'}
+          <span style={isUiSource ? CUSTOM_PILL_STYLE : YAML_PILL_STYLE} title={importBlocker ?? undefined}>
+            {isUiSource ? 'Custom' : importBlocker ? 'YAML (advanced)' : 'YAML'}
           </span>
         </div>
 
@@ -802,6 +818,20 @@ function ConnectorRow({
                   style={MENU_ITEM_STYLE}
                 >
                   {disconnecting ? 'Disconnecting…' : 'Disconnect'}
+                </button>
+              ) : null}
+              {canImport ? (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    onCloseMenu()
+                    void handleImport()
+                  }}
+                  className="mcpConnMenuItem"
+                  style={MENU_ITEM_STYLE}
+                >
+                  Import to UI
                 </button>
               ) : null}
               {isUiSource ? (

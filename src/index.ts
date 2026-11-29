@@ -19,6 +19,7 @@ import {
   maskUiServerConfig,
   validateServerName,
 } from './server-config-store'
+import { yamlImportBlocker } from './yaml-import'
 import { SsrfValidationError, validateRemoteUrl } from './transports/remote'
 
 export const name = 'mcp-apps'
@@ -38,14 +39,20 @@ declare module '@deepseek-ai/cordis' {
 
 export function apply(ctx: Context, config: Config) {
   const configStore = new ServerConfigStore()
-  const yamlServerNames = new Set(Object.keys(config.servers ?? {}))
+  const yamlConfigs = config.servers ?? {}
+  const storedServers = configStore.list()
+  // A YAML server whose settings fit the UI and that was imported (same name in the store) is shadowed by the UI copy.
+  const yamlServerNames = new Set(
+    Object.keys(yamlConfigs).filter(n => !(Object.hasOwn(storedServers, n) && yamlImportBlocker(yamlConfigs[n]) === null))
+  )
   const mergedServers: Record<string, ServerConfig> = {}
-  for (const [srvName, srvCfg] of Object.entries(configStore.list())) {
+  for (const [srvName, srvCfg] of Object.entries(storedServers)) {
     if (!yamlServerNames.has(srvName)) {
       mergedServers[srvName] = { ...srvCfg, source: 'ui' }
     }
   }
-  for (const [srvName, srvCfg] of Object.entries(config.servers ?? {})) {
+  for (const srvName of yamlServerNames) {
+    const srvCfg = yamlConfigs[srvName]!
     mergedServers[srvName] = srvCfg.transport === 'stdio' ? srvCfg : { ...srvCfg, source: 'yaml' }
   }
   const effectiveConfig: Config = { ...config, servers: mergedServers }
@@ -167,7 +174,12 @@ export function apply(ctx: Context, config: Config) {
               // Read-only, no session token: connection status is not
               // session-scoped and carries no secrets (see ServerStatus).
               await pool.waitForInitialSync()
-              return { ok: true as const, value: pool.getStatusSnapshot() }
+              return {
+                ok: true as const,
+                value: pool.getStatusSnapshot().map(item => (
+                  yamlServerNames.has(item.name) ? { ...item, yamlImportBlocker: yamlImportBlocker(yamlConfigs[item.name]) } : item
+                )),
+              }
             }
 
             case 'resources/list': {
@@ -586,6 +598,36 @@ export function apply(ctx: Context, config: Config) {
               })
             }
 
+            case 'servers/import-yaml': {
+              const srvName = typeof params.name === 'string' ? params.name.trim() : ''
+              try {
+                validateServerName(srvName)
+              } catch (err) {
+                return failure('bad-request', err instanceof Error ? err.message : String(err))
+              }
+              if (!yamlServerNames.has(srvName)) {
+                return failure('not-found', `Server "${srvName}" is not a YAML server`)
+              }
+              const yamlCfg = yamlConfigs[srvName]
+              const blocker = yamlImportBlocker(yamlCfg)
+              if (blocker || !yamlCfg || yamlCfg.transport === 'stdio') {
+                return failure('forbidden', `Server "${srvName}" cannot be imported: ${blocker ?? 'not a remote server'}`)
+              }
+              return withServerConfigLock(srvName, async () => {
+                try {
+                  await validateRemoteUrl(yamlCfg.url)
+                  const saved = configStore.upsert(srvName, { ...yamlCfg, source: 'ui' })
+                  yamlServerNames.delete(srvName)
+                  await pool.upsertServer(srvName, saved, { clearOAuth: false })
+                  notifyUiToolsChanged()
+                  const status = pool.getStatusSnapshot().find(s => s.name === srvName)
+                  return { ok: true as const, value: { server: status } }
+                } catch (err) {
+                  return failure('bad-request', err instanceof Error ? err.message : String(err))
+                }
+              })
+            }
+
             case 'servers/remove': {
               const srvName = typeof params.server === 'string'
                 ? params.server.trim()
@@ -675,6 +717,7 @@ export function apply(ctx: Context, config: Config) {
       'servers/probe',
       'servers/config',
       'servers/upsert',
+      'servers/import-yaml',
       'servers/remove',
       'resources/list',
       'resources/read',

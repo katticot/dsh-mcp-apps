@@ -575,7 +575,10 @@ describe('RPC tools/call Authorization and Lifecycle', () => {
     expect(res).toEqual({
       ok: true,
       value: [
-        { name: 'analytics', transport: 'stdio', connected: true, toolCount: 2, uiToolCount: 1, source: 'yaml', authKind: 'none' },
+        {
+          name: 'analytics', transport: 'stdio', connected: true, toolCount: 2, uiToolCount: 1, source: 'yaml', authKind: 'none',
+          yamlImportBlocker: 'Local (stdio) servers must stay in cordis.patch.yml',
+        },
       ],
     })
     expect(statusSpy).toHaveBeenCalled()
