@@ -89,6 +89,26 @@ If you added servers via YAML, restart DSH (`pnpm dlx @deepseek-ai/dsh@0.2.1-rc.
 | :---: | :---: |
 | ![Elicitation overlay](docs/screenshots/elicitation-overlay.png) | ![Server status and active task](docs/screenshots/plugins-status-tasks.png) |
 
+### Try the demo server
+
+A hosted demo exercises all three 0.3.0 features without you writing a server: OAuth `client_credentials`, form + URL + out-of-band (-32042) elicitation, and task-augmented calls with live status and cancellation.
+
+1. **Plugins → MCP Servers → Add server** and paste `https://dsh-demo-all-in-one.keita-atticot.workers.dev/mcp`.
+2. DSH probes it as **M2M**; enter client id `demo-client` and secret `demo-secret`.
+3. Call these tools from the agent:
+
+| Tool | What it demonstrates |
+| --- | --- |
+| `demo_form_elicit` | Form overlay with string, email, integer, boolean, `oneOf`, `anyOf`, date and date-time fields |
+| `demo_url_elicit` | In-band URL overlay; the served `/connect` page closes it |
+| `demo_oob_auth` | Server responds `-32042` (URL elicitation required); authorize, then retry |
+| `reset_oob_auth` | Makes `demo_oob_auth` fail with `-32042` again |
+| `demo_long_task` | Task-augmented call with live `statusMessage` and a working **Cancel** |
+| `demo_optional_task` | `taskSupport: optional` routing — a task when the host augments the call |
+| `expire_token` | Revokes every token; the next call gets `401` and DSH re-fetches one |
+
+It is a **public demo**: the authorization server is a mock (fixed client id/secret, opaque 300 s tokens, unauthenticated `/connect`), so do not put anything private behind it. Run your own instead: `node scripts/demo-all-in-one-server.mjs` serves the same server on `127.0.0.1:4321`, or deploy [deploy/cloudflare-demo](deploy/cloudflare-demo) to your own Cloudflare account (`npx wrangler dev` locally, `npx wrangler deploy` to host).
+
 ---
 
 ## How it works
