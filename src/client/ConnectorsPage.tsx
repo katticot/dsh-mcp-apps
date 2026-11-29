@@ -13,6 +13,7 @@ import {
   type MaskedUiServerConfig,
 } from './AddConnectorModal'
 import { ToolsDrawer } from './ToolsDrawer'
+import { useSurfaceColors } from './surface'
 
 export interface ConnectorsPageProps {
   connection: ClientConnectionRpc
@@ -418,6 +419,7 @@ function DeleteConfirmDialog({
   onCancel: () => void
   onConfirm: () => void
 }) {
+  const surface = useSurfaceColors()
   const dialogRef = useRef<HTMLDivElement | null>(null)
   const previousFocusRef = useRef<HTMLElement | null>(
     typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
@@ -467,7 +469,7 @@ function DeleteConfirmDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="dsh-mcp-delete-title"
-        style={DELETE_DIALOG_STYLE}
+        style={{ ...DELETE_DIALOG_STYLE, ...surface }}
       >
         <h3 id="dsh-mcp-delete-title" style={{ margin: '0 0 8px 0', fontSize: 15, fontWeight: 600 }}>
           Remove connector &ldquo;{targetName}&rdquo;?
@@ -528,6 +530,7 @@ function ConnectorRow({
   onRemove: () => void
   onRefresh: () => void
 }) {
+  const surface = useSurfaceColors()
   const [actionError, setActionError] = useState<string | null>(null)
   const [connecting, setConnecting] = useState(false)
   const [retrying, setRetrying] = useState(false)
@@ -758,7 +761,7 @@ function ConnectorRow({
               ref={menuRef}
               role="menu"
               onKeyDown={handleMenuKeyDown}
-              style={flipMenuUp ? { ...MENU_POPOVER_STYLE, bottom: '100%', top: 'auto', marginBottom: 4 } : MENU_POPOVER_STYLE}
+              style={flipMenuUp ? { ...MENU_POPOVER_STYLE, ...surface, bottom: '100%', top: 'auto', marginBottom: 4 } : { ...MENU_POPOVER_STYLE, ...surface }}
               data-mcp-apps-menu={server.name}
               data-flip-up={flipMenuUp ? 'true' : undefined}
               onClick={e => e.stopPropagation()}
@@ -1116,8 +1119,8 @@ const CONNECT_ACTION_BTN_STYLE: React.CSSProperties = {
 const RECONNECT_ACTION_BTN_STYLE: React.CSSProperties = {
   ...CONNECT_ACTION_BTN_STYLE,
   border: '1px solid transparent',
-  background: 'var(--dsw-alias-label-primary, #111827)',
-  color: 'var(--dsw-alias-bg-elevated, #ffffff)',
+  background: 'var(--dsw-alias-state-info-primary, #2563eb)',
+  color: '#ffffff',
 }
 
 const OVERFLOW_BTN_STYLE: React.CSSProperties = {
@@ -1140,7 +1143,8 @@ const MENU_POPOVER_STYLE: React.CSSProperties = {
   padding: 4,
   borderRadius: 'var(--dsw-radius-sm, 8px)',
   border: '1px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.14))',
-  background: 'var(--dsw-alias-bg-elevated, #ffffff)',
+  background: 'var(--dsw-alias-bg-elevated, Canvas)',
+  color: 'var(--dsw-alias-label-primary, CanvasText)',
   boxShadow: '0 8px 24px rgba(0, 0, 0, 0.14)',
   display: 'flex',
   flexDirection: 'column',
@@ -1251,8 +1255,8 @@ const DELETE_DIALOG_STYLE: React.CSSProperties = {
   maxWidth: 380,
   borderRadius: 'var(--dsw-radius-lg, 14px)',
   border: '1px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.16))',
-  background: 'var(--dsw-alias-bg-elevated, #ffffff)',
-  color: 'var(--dsw-alias-label-primary, #111827)',
+  background: 'var(--dsw-alias-bg-elevated, Canvas)',
+  color: 'var(--dsw-alias-label-primary, CanvasText)',
   boxShadow: '0 16px 40px rgba(0, 0, 0, 0.2)',
   padding: 18,
 }

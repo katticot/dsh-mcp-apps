@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import type { ClientConnectionRpc } from './McpAppToolView'
+import { useSurfaceColors } from './surface'
 
 const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -119,6 +120,7 @@ function initialAuthMode(cfg?: MaskedUiServerConfig): AuthMode {
 }
 
 export function AddConnectorModal({ connection, mode, initialConfig, onClose, onSaved }: AddConnectorModalProps) {
+  const surface = useSurfaceColors()
   const isEdit = mode === 'edit' && Boolean(initialConfig)
 
   const [step, setStep] = useState<'url' | 'configure'>(isEdit ? 'configure' : 'url')
@@ -396,7 +398,7 @@ export function AddConnectorModal({ connection, mode, initialConfig, onClose, on
         role="dialog"
         aria-modal="true"
         aria-labelledby="dsh-mcp-connector-modal-title"
-        style={DIALOG_STYLE}
+        style={{ ...DIALOG_STYLE, ...surface }}
       >
         <style>{MODAL_STYLE_CSS}</style>
         <div style={HEADER_STYLE}>
@@ -771,8 +773,8 @@ const DIALOG_STYLE: React.CSSProperties = {
   overflowY: 'auto',
   borderRadius: 'var(--dsw-radius-lg, 14px)',
   border: '1px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.16))',
-  background: 'var(--dsw-alias-bg-elevated, #ffffff)',
-  color: 'var(--dsw-alias-label-primary, #111827)',
+  background: 'var(--dsw-alias-bg-elevated, Canvas)',
+  color: 'var(--dsw-alias-label-primary, CanvasText)',
   boxShadow: '0 16px 40px rgba(0, 0, 0, 0.2)',
   padding: 20,
   fontSize: 13,
