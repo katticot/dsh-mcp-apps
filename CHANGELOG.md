@@ -4,6 +4,25 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.1] - 2026-11-29
+
+Follow-up to the 0.3.0 review: the connectors UI no longer offers actions the host refuses, and stored headers are visible and removable while an OAuth mode is selected.
+
+### Added
+
+- **Per-header removal while an OAuth mode is selected.** A connector can carry both custom headers and OAuth (YAML import allows it), and the dialog now lists those stored headers with a `Remove`/`Keep` control. Removing one drops only that header on save; keeping it re-sends the masked value through `preserveHeaderKeys`. Previously the choice was all-or-nothing: keep every header, or switch to `none` and lose OAuth with it.
+
+### Changed
+
+- **`Remove` is blocked for a connector that still has a `cordis.patch.yml` entry**, including after import. `servers/status` reports `yamlDefined`, the menu shows a disabled "Remove (YAML entry first)" item with the reason, and the confirmation dialog says the YAML entry must also be deleted, instead of offering a removal that the host refuses.
+- **The delete dialog no longer promises a clean removal for such connectors.** For ordinary UI-managed servers the wording is unchanged.
+
+### Fixed
+
+- **The test suite no longer collects stale in-repo worktree copies.** `.claude/worktrees/**` held a second copy of this suite, so ~18 spec files ran twice and the reported test count was inflated; `vitest.config.ts` now excludes it.
+
+**Known limitations:** unchanged from 0.3.0.
+
 ## [0.3.0] - 2026-11-29
 
 Adds an **MCP Servers** management interface: remote connectors can be added, edited, and removed from DSH without editing `cordis.patch.yml`, and browser OAuth no longer requires `externalUrl`.
@@ -232,6 +251,7 @@ Initial release: Universal MCP Apps (SEP-1865) host & UI plugin for DeepSeek Har
 
 [v0.1.0](https://github.com/katticot/dsh-mcp-apps/releases/tag/v0.1.0)
 
+[0.3.1]: https://github.com/katticot/dsh-mcp-apps/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/katticot/dsh-mcp-apps/compare/v0.2.7...v0.3.0
 [0.2.7]: https://github.com/katticot/dsh-mcp-apps/compare/v0.2.6...v0.2.7
 [0.2.6]: https://github.com/katticot/dsh-mcp-apps/compare/v0.2.5...v0.2.6
