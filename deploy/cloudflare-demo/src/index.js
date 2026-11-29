@@ -1,0 +1,256 @@
+/**
+ * Cloudflare Worker port of scripts/demo-all-in-one-server.mjs.
+ *
+ * Same three 0.2.7 demos as the local server — OAuth `client_credentials`,
+ * form/URL/-32042 elicitation, and task-augmented tools — but the state that the
+ * Node script kept in module scope now lives in Durable Objects:
+ *
+ *   AUTH     one instance (`demo-auth`): the access-token map
+ *   SESSION  one instance per `mcp-session-id`: McpServer + transport, the
+ *            out-of-band authorization flag, and storage-backed task progress
+ *
+ * Run locally: npx wrangler dev --port 8787   (then point DSH at http://127.0.0.1:8787/mcp)
+ * Deploy:      npx wrangler deploy            (optionally: wrangler secret put CLIENT_SECRET)
+ *
+ * Env: CLIENT_ID / CLIENT_SECRET (default demo-client / demo-secret — demo only).
+ */
+import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js'
+import { AuthDO } from './auth-do.js'
+import { SessionDO } from './session-do.js'
+
+export { AuthDO, SessionDO }
+
+const DEFAULT_CLIENT_ID = 'demo-client'
+const DEFAULT_CLIENT_SECRET = 'demo-secret'
+const MAX_BODY_BYTES = 1024 * 1024
+
+const sendJson = (status, body, headers = {}) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers },
+  })
+
+const sendJsonRpcError = (status, id, code, message) =>
+  sendJson(status, { jsonrpc: '2.0', error: { code, message }, id: id ?? null })
+
+const unauthorized = origin =>
+  sendJson(401, { error: 'invalid_token' }, {
+    'www-authenticate': `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
+  })
+
+const methodNotAllowed = allow => sendJson(405, { error: 'method_not_allowed' }, { allow })
+
+function parseBasicAuth(header) {
+  if (typeof header !== 'string') return undefined
+  const match = /^Basic\s+(.+)$/i.exec(header.trim())
+  if (!match) return undefined
+  let decoded
+  try {
+    decoded = atob(match[1])
+  } catch {
+    return undefined
+  }
+  const separator = decoded.indexOf(':')
+  if (separator < 0) return undefined
+  return { clientId: decoded.slice(0, separator), clientSecret: decoded.slice(separator + 1) }
+}
+
+function parseBearer(header) {
+  if (typeof header !== 'string') return undefined
+  return /^Bearer\s+(.+)$/i.exec(header.trim())?.[1]
+}
+
+async function readCapped(request) {
+  const raw = await request.text()
+  if (raw.length > MAX_BODY_BYTES) throw new Error('request body too large')
+  return raw
+}
+
+/** Headers copied onto a request forwarded to a Durable Object. */
+function forwardedHeaders(request, extra) {
+  const headers = new Headers(request.headers)
+  for (const [key, value] of Object.entries(extra)) headers.set(key, value)
+  return headers
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url)
+    const origin = url.origin
+    const path = url.pathname
+    const auth = env.AUTH.get(env.AUTH.idFromName('demo-auth'))
+
+    if (path === '/.well-known/oauth-protected-resource' || path === '/.well-known/oauth-protected-resource/mcp') {
+      if (request.method !== 'GET') return methodNotAllowed('GET')
+      return sendJson(200, { resource: `${origin}/mcp`, authorization_servers: [origin] })
+    }
+
+    if (path === '/.well-known/oauth-authorization-server') {
+      if (request.method !== 'GET') return methodNotAllowed('GET')
+      return sendJson(200, {
+        issuer: origin,
+        authorization_endpoint: `${origin}/authorize`,
+        token_endpoint: `${origin}/token`,
+        response_types_supported: ['code'],
+        grant_types_supported: ['client_credentials'],
+        token_endpoint_auth_methods_supported: ['client_secret_basic'],
+      })
+    }
+
+    if (path === '/token') {
+      if (request.method !== 'POST') return methodNotAllowed('POST')
+      const credentials = parseBasicAuth(request.headers.get('authorization'))
+      const clientId = env.CLIENT_ID || DEFAULT_CLIENT_ID
+      const clientSecret = env.CLIENT_SECRET || DEFAULT_CLIENT_SECRET
+      if (!credentials || credentials.clientId !== clientId || credentials.clientSecret !== clientSecret) {
+        return sendJson(401, { error: 'invalid_client' }, { 'www-authenticate': 'Basic realm="demo"' })
+      }
+      const params = new URLSearchParams(await readCapped(request))
+      if (params.get('grant_type') !== 'client_credentials') {
+        return sendJson(400, { error: 'unsupported_grant_type' })
+      }
+      const issued = await (await auth.fetch('https://auth/__issue', { method: 'POST' })).json()
+      return sendJson(200, issued)
+    }
+
+    if (path === '/admin/revoke-tokens') {
+      if (request.method !== 'POST') return methodNotAllowed('POST')
+      return sendJson(200, await (await auth.fetch('https://auth/__revoke', { method: 'POST' })).json())
+    }
+
+    if (path === '/connect') {
+      if (request.method !== 'GET') return methodNotAllowed('GET')
+      const elicitationId = url.searchParams.get('id') ?? ''
+      const sessionId = url.searchParams.get('session') ?? ''
+      return new Response(connectPage(elicitationId, sessionId), {
+        headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
+      })
+    }
+
+    if (path === '/connect/complete') {
+      if (request.method !== 'POST') return methodNotAllowed('POST')
+      const raw = await readCapped(request)
+      const contentType = request.headers.get('content-type') ?? ''
+      let elicitationId = ''
+      let sessionId = ''
+      if (contentType.includes('application/json')) {
+        let parsed = {}
+        try {
+          parsed = raw ? JSON.parse(raw) : {}
+        } catch {
+          return sendJson(400, { ok: false, error: 'invalid_json' })
+        }
+        elicitationId = String(parsed.elicitationId ?? parsed.id ?? '')
+        sessionId = String(parsed.sessionId ?? parsed.session ?? '')
+      } else {
+        const params = new URLSearchParams(raw)
+        elicitationId = params.get('elicitationId') ?? params.get('id') ?? ''
+        sessionId = params.get('sessionId') ?? params.get('session') ?? ''
+      }
+      if (!sessionId) return sendJson(404, { ok: false, error: 'unknown or expired session' })
+      const session = env.SESSION.get(env.SESSION.idFromName(sessionId))
+      const authorized = await session.fetch('https://session/__authorize', {
+        method: 'POST',
+        body: JSON.stringify({ elicitationId }),
+        headers: { 'content-type': 'application/json' },
+      })
+      const { ok, notified } = await authorized.json()
+      return sendJson(ok ? 200 : 404, { ok, sessionId, elicitationId, notified })
+    }
+
+    if (path === '/mcp') {
+      const token = parseBearer(request.headers.get('authorization'))
+      if (!token) return unauthorized(origin)
+      const valid = await (await auth.fetch('https://auth/__validate', {
+        method: 'POST',
+        body: JSON.stringify({ token }),
+        headers: { 'content-type': 'application/json' },
+      })).json()
+      if (!valid.ok) return unauthorized(origin)
+
+      if (request.method !== 'POST' && request.method !== 'GET' && request.method !== 'DELETE') {
+        return methodNotAllowed('POST, GET, DELETE')
+      }
+
+      const sessionId = request.headers.get('mcp-session-id')
+      if (sessionId) {
+        const session = env.SESSION.get(env.SESSION.idFromName(sessionId))
+        return session.fetch(new Request(request.url, {
+          method: request.method,
+          headers: forwardedHeaders(request, { 'x-demo-session-id': sessionId, 'x-demo-origin': origin }),
+          body: request.method === 'GET' ? undefined : await request.text(),
+        }))
+      }
+
+      if (request.method !== 'POST') return sendJsonRpcError(400, null, -32000, 'Bad Request: No valid session ID provided')
+      let parsed
+      try {
+        parsed = JSON.parse(await readCapped(request))
+      } catch {
+        return sendJsonRpcError(400, null, -32700, 'Parse error')
+      }
+      if (!isInitializeRequest(parsed)) {
+        return sendJsonRpcError(400, parsed?.id, -32000, 'Bad Request: No valid session ID provided')
+      }
+      const newSessionId = crypto.randomUUID()
+      const session = env.SESSION.get(env.SESSION.idFromName(newSessionId))
+      return session.fetch(new Request(request.url, {
+        method: 'POST',
+        headers: forwardedHeaders(request, { 'x-demo-session-id': newSessionId, 'x-demo-origin': origin }),
+        body: JSON.stringify(parsed),
+      }))
+    }
+
+    return sendJson(404, { error: 'not_found' })
+  },
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, character => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  })[character])
+}
+
+function connectPage(elicitationId, sessionId) {
+  const id = escapeHtml(elicitationId)
+  const session = escapeHtml(sessionId)
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Authorize demo account</title>
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; margin: 0; display: grid; place-items: center; min-height: 100vh; background: #0b1020; color: #e7ecff; }
+  main { width: min(30rem, 90vw); padding: 2rem; border-radius: 1rem; background: #151c33; box-shadow: 0 1rem 3rem rgba(0,0,0,.45); }
+  h1 { font-size: 1.25rem; margin: 0 0 .5rem; }
+  p { color: #aab4d4; margin: 0 0 1.25rem; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: .35rem 1rem; font-size: .8rem; margin: 0 0 1.5rem; }
+  dt { color: #7d89ad; }
+  dd { margin: 0; word-break: break-all; }
+  button { width: 100%; padding: .75rem 1rem; border: 0; border-radius: .5rem; background: #5b8cff; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+  button:hover { background: #719cff; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Authorize demo account</h1>
+  <p>This page completes the dsh-mcp-apps demo server's out-of-band URL elicitation.</p>
+  <dl>
+    <dt>elicitationId</dt><dd><code>${id}</code></dd>
+    <dt>session</dt><dd><code>${session}</code></dd>
+  </dl>
+  <form method="post" action="/connect/complete">
+    <input type="hidden" name="elicitationId" value="${id}">
+    <input type="hidden" name="sessionId" value="${session}">
+    <button type="submit">Authorize Demo Account</button>
+  </form>
+</main>
+</body>
+</html>
+`
+}

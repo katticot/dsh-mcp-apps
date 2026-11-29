@@ -1,0 +1,27 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "dsh-demo-all-in-one",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  // The MCP SDK touches node:crypto / node:buffer on some paths.
+  "compatibility_flags": ["nodejs_compat"],
+  // The SDK's cfworker validator provider resolves @cfworker/json-schema from
+  // its own (pnpm) location, where it is not installed; point esbuild here.
+  "alias": {
+    "@cfworker/json-schema": "./node_modules/@cfworker/json-schema/dist/esm/index.js"
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "AUTH", "class_name": "AuthDO" },
+      { "name": "SESSION", "class_name": "SessionDO" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      // SQLite-backed classes are the ones available on the Workers free plan.
+      "new_sqlite_classes": ["AuthDO", "SessionDO"]
+    }
+  ],
+  "observability": { "enabled": true }
+}

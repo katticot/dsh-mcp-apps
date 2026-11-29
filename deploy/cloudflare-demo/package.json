@@ -1,0 +1,9 @@
+{
+  "name": "dsh-demo-all-in-one-worker",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker port of scripts/demo-all-in-one-server.mjs (demo only).",
+  "dependencies": {
+    "@cfworker/json-schema": "^4.1.7"
+  }
+}
