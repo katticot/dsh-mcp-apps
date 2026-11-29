@@ -1202,8 +1202,10 @@ export class ServerPool {
   probeServer(url: string, signal?: AbortSignal): Promise<ProbeRemoteServerResult> {
     return probeRemoteServer(url, {
       signal,
-      // The loopback listener makes browser OAuth available without `externalUrl`.
-      hasExternalUrl: true,
+      // Deliberately NOT `externalUrl || loopback`: the loopback listener only
+      // works for a browser on this same machine, so a host without
+      // `externalUrl` still needs the UI to warn about remote sign-in.
+      hasExternalUrl: Boolean(this.config.externalUrl),
     })
   }
 

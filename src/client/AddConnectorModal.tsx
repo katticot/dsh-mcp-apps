@@ -269,6 +269,17 @@ export function AddConnectorModal({ connection, mode, initialConfig, onClose, on
 
     let headers: Record<string, string> | undefined
     const preserveHeaderKeys: string[] = []
+    // A connector can carry both stored headers and OAuth (YAML import allows
+    // that). Choosing an OAuth mode would otherwise send `headers: {}` and
+    // silently delete them, so re-send the stored keys with empty values and let
+    // the host restore them from the stored config. Choosing `none` is an
+    // explicit request for no authentication and clears them instead.
+    const storedHeaderKeys = Object.keys(initialConfig?.headers ?? {})
+    const preservesStoredHeaders = activeAuth !== 'header' && activeAuth !== 'none' && !originChanged
+    if (preservesStoredHeaders && storedHeaderKeys.length > 0) {
+      headers = Object.fromEntries(storedHeaderKeys.map(k => [k, '']))
+      preserveHeaderKeys.push(...storedHeaderKeys)
+    }
     if (activeAuth === 'header') {
       headers = {}
       for (const entry of headerEntries) {
@@ -566,8 +577,9 @@ export function AddConnectorModal({ connection, mode, initialConfig, onClose, on
 
             {showExternalUrlNotice ? (
               <div style={WARNING_BOX_STYLE} role="note" data-mcp-apps-external-url-hint>
-                Browser OAuth requires <code>externalUrl</code> to be set in <code>cordis.patch.yml</code> (e.g.{' '}
-                <code>externalUrl: https://your-dsh-host.example.com</code>) so the callback URL can be registered.
+                Browser sign-in completes against this host's loopback callback, so it only works from a
+                browser on this machine. To use DSH from another device, set <code>externalUrl</code> in{' '}
+                <code>cordis.patch.yml</code> (e.g. <code>externalUrl: https://your-dsh-host.example.com</code>).
               </div>
             ) : null}
 

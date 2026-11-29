@@ -40,6 +40,11 @@ declare module '@deepseek-ai/cordis' {
 export function apply(ctx: Context, config: Config) {
   const configStore = new ServerConfigStore()
   const yamlConfigs = config.servers ?? {}
+  // Every name defined in cordis.patch.yml, immutable for the life of the
+  // process. `yamlServerNames` below is narrowed when a server is imported, but
+  // the YAML entry itself is never deleted from disk, so removal must keep
+  // testing against this set or the next start re-materialises the server.
+  const yamlDefinedNames = new Set(Object.keys(yamlConfigs))
   const storedServers = configStore.list()
   // A YAML server whose settings fit the UI and that was imported (same name in the store) is shadowed by the UI copy.
   const yamlServerNames = new Set(
@@ -407,8 +412,10 @@ export function apply(ctx: Context, config: Config) {
 
             case 'servers/config': {
               const uiServers = configStore.list()
-              // Browser OAuth no longer needs `externalUrl`: the host-owned loopback listener covers it.
-              const hasExternalUrl = true
+              // Reports whether a browser on ANOTHER machine can complete sign-in. The
+              // loopback listener does not count: `127.0.0.1` resolves on the browser's
+              // host, so the UI must still warn when `externalUrl` is unset.
+              const hasExternalUrl = Boolean(config.externalUrl)
               const configs = Object.entries(uiServers)
                 .filter(([srvName]) => !yamlServerNames.has(srvName))
                 .map(([srvName, srvCfg]) => ({
@@ -639,8 +646,11 @@ export function apply(ctx: Context, config: Config) {
               } catch (err) {
                 return failure('bad-request', err instanceof Error ? err.message : String(err))
               }
-              if (yamlServerNames.has(srvName)) {
-                return failure('forbidden', `Server "${srvName}" is configured in cordis.patch.yml and cannot be removed from the UI`)
+              if (yamlDefinedNames.has(srvName)) {
+                return failure(
+                  'forbidden',
+                  `Server "${srvName}" is defined in cordis.patch.yml (including after import), so removing it from the UI would resurrect it on the next start; remove its YAML entry first`
+                )
               }
               return withServerConfigLock(srvName, async () => {
                 const removedFromStore = configStore.remove(srvName)

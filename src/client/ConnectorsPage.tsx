@@ -614,7 +614,7 @@ function ConnectorRow({
         setActionError('Host returned an invalid authorize response')
         return
       }
-      window.open(value.authorizeUrl, '_blank', 'popup')
+      window.open(value.authorizeUrl, '_blank', 'popup,noopener,noreferrer')
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err))
     } finally {

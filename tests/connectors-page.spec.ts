@@ -449,8 +449,70 @@ describe('ConnectorsPage & AddConnectorModal', () => {
     }))
   })
 
-  it('ignores stale out-of-order refresh responses', async () => {
-    let resolveSlow!: (v: any) => void
+  it('preserves stored headers when an OAuth connector is saved without touching its auth mode', async () => {
+    const call = vi.fn(async (_: string, endpoint: string): Promise<any> => {
+      if (endpoint === 'mcp-apps/servers/status') {
+        return {
+          ok: true as const,
+          value: [{
+            name: 'mixed',
+            transport: 'streamable-http',
+            connected: false,
+            toolCount: 0,
+            uiToolCount: 0,
+            source: 'ui',
+            authKind: 'oauth',
+            oauth: { state: 'unauthenticated', grantType: 'authorization_code' },
+          }],
+        }
+      }
+      if (endpoint === 'mcp-apps/servers/config') {
+        return {
+          ok: true as const,
+          value: [{
+            name: 'mixed',
+            transport: 'streamable-http',
+            url: 'https://mcp.example.com/mcp',
+            headers: { 'X-Api-Key': '', Authorization: '' },
+            secretKeys: ['X-Api-Key', 'Authorization'],
+            oauth: { grantType: 'authorization_code', clientId: 'cid-1', hasClientSecret: true },
+            allowAppToolCalls: 'deny',
+            enableTasks: false,
+            hasExternalUrl: true,
+          }],
+        }
+      }
+      if (endpoint === 'mcp-apps/servers/upsert') return { ok: true as const, value: { server: {} } }
+      return { ok: true as const, value: [] }
+    })
+    await renderPage(call)
+
+    await act(async () => {
+      ;(container!.querySelector('[data-mcp-apps-menu-trigger="mixed"]') as HTMLButtonElement).click()
+    })
+    await act(async () => {
+      Array.from(container!.querySelectorAll<HTMLButtonElement>('[data-mcp-apps-menu="mixed"] button'))
+        .find(b => b.textContent === 'Edit')!
+        .click()
+    })
+
+    const modal = container!.querySelector('[data-mcp-apps-connector-modal]')!
+    const saveBtn = Array.from(modal.querySelectorAll('button')).find(b => b.textContent === 'Save')!
+    await act(async () => {
+      saveBtn.click()
+      await Promise.resolve()
+    })
+
+    // A connector carrying both headers and OAuth must not lose its headers just
+    // because the dialog re-opened in an OAuth mode.
+    expect(call).toHaveBeenCalledWith('/api', 'mcp-apps/servers/upsert', expect.objectContaining({
+      name: 'mixed',
+      headers: { 'X-Api-Key': '', Authorization: '' },
+      preserveHeaderKeys: ['X-Api-Key', 'Authorization'],
+    }))
+  })
+
+  it('ignores stale out-of-order refresh responses', async () => {    let resolveSlow!: (v: any) => void
     const slow = new Promise(resolve => { resolveSlow = resolve })
     let statusCall = 0
     const listeners = new Map<string, () => void>()
@@ -584,7 +646,7 @@ describe('ConnectorsPage & AddConnectorModal', () => {
       await Promise.resolve()
     })
     expect(call).toHaveBeenCalledWith('/api', 'mcp-apps/oauth/authorize', { server: 'notion' })
-    expect(openSpy).toHaveBeenCalledWith('https://auth.example.com/login', '_blank', 'popup')
+    expect(openSpy).toHaveBeenCalledWith('https://auth.example.com/login', '_blank', 'popup,noopener,noreferrer')
 
     // Reconnect on disconnected M2M server ('broken-m2m')
     const m2mRow = container!.querySelector('[data-mcp-apps-connector-row="broken-m2m"]')!

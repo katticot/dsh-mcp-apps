@@ -306,7 +306,7 @@ describe('Server Management, Probe, SSRF & Hot-Reload', () => {
       for (const n of ['envsecret', 'withvars', 'local', 'loud']) expect(typeof by[n]).toBe('string')
     })
 
-    it('imports a plain server, then lets the UI edit and remove it', async () => {
+    it('imports a plain server, lets the UI edit it, and refuses removal while the YAML entry exists', async () => {
       vi.spyOn(ServerPool.prototype, 'startAll').mockResolvedValue(undefined)
       vi.spyOn(ServerPool.prototype, 'stopAll').mockResolvedValue(undefined)
       vi.spyOn(ServerPool.prototype, 'upsertServer').mockResolvedValue(undefined as any)
@@ -318,6 +318,14 @@ describe('Server Management, Probe, SSRF & Hot-Reload', () => {
       expect(new ServerConfigStore().get('plain')).toMatchObject({ url: 'https://mcp.example.com/mcp', source: 'ui', allowAppToolCalls: 'approve' })
       expect((await call('servers/import-yaml', { name: 'plain' })).ok).toBe(false)
       expect((await call('servers/upsert', { name: 'plain', transport: 'streamable-http', url: 'https://mcp.example.com/mcp' })).ok).toBe(true)
+
+      // Import leaves the cordis.patch.yml entry on disk, so removal must be
+      // refused rather than deleting only the UI copy and resurrecting the
+      // server as `source: 'yaml'` on the next start.
+      const remove = await call('servers/remove', { server: 'plain' })
+      expect(remove.ok).toBe(false)
+      expect(remove.ok === false && remove.error.message).toContain('cordis.patch.yml')
+      expect(new ServerConfigStore().get('plain')).toBeTruthy()
     })
 
     it('refuses to import privileged or unknown servers', async () => {
@@ -330,6 +338,41 @@ describe('Server Management, Probe, SSRF & Hot-Reload', () => {
         expect(new ServerConfigStore().has(n)).toBe(false)
       }
       expect((await call('servers/import-yaml', { name: 'nope' })).ok).toBe(false)
+    })
+
+    it('reports hasExternalUrl from config.externalUrl so remote-browser sign-in stays warned', async () => {
+      vi.spyOn(ServerPool.prototype, 'startAll').mockResolvedValue(undefined)
+      vi.spyOn(ServerPool.prototype, 'stopAll').mockResolvedValue(undefined)
+
+      // The loopback listener is not remotely reachable, so it must not count.
+      const withoutUrl = makeRpcHarness()
+      await withoutUrl.call('servers/upsert', { name: 'a', transport: 'streamable-http', url: 'https://mcp.example.com/mcp' })
+      expect((await withoutUrl.call('servers/config', null)).value[0].hasExternalUrl).toBe(false)
+
+      const withUrl = makeRpcHarness({ servers: {}, externalUrl: 'https://dsh.example.com' })
+      await withUrl.call('servers/upsert', { name: 'b', transport: 'streamable-http', url: 'https://mcp.example.com/mcp' })
+      expect((await withUrl.call('servers/config', null)).value[0].hasExternalUrl).toBe(true)
+    })
+
+    it('rejects header names and values containing control characters', async () => {
+      vi.spyOn(ServerPool.prototype, 'startAll').mockResolvedValue(undefined)
+      vi.spyOn(ServerPool.prototype, 'stopAll').mockResolvedValue(undefined)
+      const { call } = makeRpcHarness()
+      const base = { name: 'ctl', transport: 'streamable-http', url: 'https://mcp.example.com/mcp' }
+
+      for (const headers of [
+        { 'X-Bad\nName': 'value' },
+        { 'X-Bad\rName': 'value' },
+        { 'X-Bad\u0000Name': 'value' },
+        { 'X-Key': 'val\nue' },
+        { 'X-Key': 'val\rue' },
+        { 'X-Key': 'val\u0000ue' },
+      ]) {
+        const res = await call('servers/upsert', { ...base, headers })
+        expect(res.ok).toBe(false)
+      }
+      expect(new ServerConfigStore().has('ctl')).toBe(false)
+      expect((await call('servers/upsert', { ...base, headers: { 'X-Key': 'plain' } })).ok).toBe(true)
     })
 
     it('on next start the imported UI copy shadows the YAML entry; privileged YAML still wins', async () => {
@@ -426,7 +469,8 @@ describe('Server Management, Probe, SSRF & Hot-Reload', () => {
         allowAppMessages: 'approve',
         elicitation: 'form',
         enableTasks: true,
-        hasExternalUrl: true,
+        // No `externalUrl` in this harness: the loopback listener must not count.
+        hasExternalUrl: false,
       }])
       expect(JSON.stringify(cfgRes)).not.toContain('top-secret-token')
       expect(JSON.stringify(cfgRes)).not.toContain('csec-1')
@@ -772,7 +816,7 @@ describe('Server Management, Probe, SSRF & Hot-Reload', () => {
             ok: true,
             transport: 'streamable-http',
             auth: 'none',
-            hasExternalUrl: true,
+            hasExternalUrl: false,
             serverName: 'live-e2e-mcp',
           },
         })
