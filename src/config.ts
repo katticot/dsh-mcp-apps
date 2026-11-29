@@ -107,6 +107,8 @@ export interface RemoteServerConfig {
   maxMessageBytes?: number
   /** Enables OAuth for this remote server. `true` uses dynamic client registration; an object statically configures a client. Remote-transport only — `stdio` servers use the `mcp-remote` workaround instead. */
   oauth?: true | OAuthOptions
+  /** Origin of this config entry (`'yaml'` from cordis.patch.yml, `'ui'` from ServerConfigStore). Defaults to `'yaml'`. */
+  source?: 'yaml' | 'ui'
 }
 
 export type ServerConfig = StdioServerConfig | RemoteServerConfig
@@ -216,6 +218,8 @@ export function resolveToolCallTimeoutMs(
 }
 
 export const SERVER_NAME_REGEX = /^(?!.*__)(?!.*_$)[a-zA-Z0-9_-]+$/
+
+export const FORBIDDEN_SERVER_NAMES = new Set(['__proto__', 'constructor', 'prototype'])
 
 const ServerNameSchema = Schema.string()
   .pattern(SERVER_NAME_REGEX)
