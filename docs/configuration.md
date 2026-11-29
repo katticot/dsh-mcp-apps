@@ -14,8 +14,8 @@
 | OAuth (`authorization_code` DCR/static & `client_credentials`) | Yes | Yes |
 | Custom headers | Yes (stored literally, masked on read) | Yes (`${VAR}` expansion + `allowedVars`) |
 | `allowAppToolCalls` | `'deny'` or `'approve'` | `'deny'`, `'approve'`, or `'allow'` |
-| `allowAppMessages` | Fixed at `'approve'` | `'deny'`, `'approve'`, or `'allow'` |
-| `elicitation` | Fixed at `'form'` | `'deny'`, `'form'`, `'url'`, or `'all'` |
+| `allowAppMessages` | Capped at `'approve'` (never `'allow'`) | `'deny'`, `'approve'`, or `'allow'` |
+| `elicitation` | Capped at `'form'` (never `'url'`/`'all'`) | `'deny'`, `'form'`, `'url'`, or `'all'` |
 | `enableTasks` | Yes | Yes |
 | `allowedPermissions` (iframe) | Fixed at `[]` | Configurable |
 | `externalUrl` | Configured in YAML (shared) | Yes |
@@ -153,7 +153,7 @@ Both `clientId` and `clientSecret` are required; an empty expanded `clientSecret
 | :--- | :--- | :--- | :--- |
 | `servers` | `Record<string, ServerConfig>` | `{}` | Map of server identifiers to transport configs. Names cannot contain `__` or end with `_`. |
 | `defaultTimeoutMs` | `number` | `30000` | Fallback timeout in ms (`>= 1`). Unless `elicitation: 'deny'` and `enableTasks: false`, tool calls get at least `300000` ms (5 min); the shorter timeout still applies to `tasks/cancel` and resource reads. |
-| `externalUrl` | `string` | — | Externally reachable DSH base URL (`http(s)://...`) for OAuth `authorization_code` `redirect_uri`. Not needed for `grantType: client_credentials`. |
+| `externalUrl` | `string` | — | Externally reachable DSH base URL (`http(s)://...`) used for the OAuth `authorization_code` `redirect_uri` when the browser runs on another machine; without it a host-owned loopback listener (`127.0.0.1:53682`, ephemeral fallback) supplies the callback. Never needed for `grantType: client_credentials`. |
 | `servers.<id>.transport` | `'stdio' \| 'sse' \| 'streamable-http'` | *(Required)* | MCP transport (`sse` kept for older servers). |
 | `servers.<id>.command` | `string` | — | Executable binary path (`stdio`). |
 | `servers.<id>.args` | `string[]` | `[]` | Command arguments (`stdio`). |

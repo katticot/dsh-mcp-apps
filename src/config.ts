@@ -116,7 +116,7 @@ export type ServerConfig = StdioServerConfig | RemoteServerConfig
 export interface Config {
   servers: Record<string, ServerConfig>
   defaultTimeoutMs?: number
-  /** This DSH host's own externally reachable base URL (e.g. `https://dsh.example.com`), used to build the OAuth `redirect_uri` for `oauth`-enabled servers. Required for OAuth — never derived from an inbound request (that value is caller-controlled and cannot be trusted for a redirect URI baked into dynamic client registration). */
+  /** This DSH host's own externally reachable base URL (e.g. `https://dsh.example.com`), used to build the OAuth `redirect_uri` for `oauth`-enabled servers. Needed only when the browser runs on another machine; otherwise a host-owned loopback listener supplies the redirect base. Never derived from an inbound request (that value is caller-controlled and cannot be trusted for a redirect URI baked into dynamic client registration). */
   externalUrl?: string
 }
 
