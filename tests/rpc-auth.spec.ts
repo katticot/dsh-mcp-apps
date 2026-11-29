@@ -577,6 +577,8 @@ describe('RPC tools/call Authorization and Lifecycle', () => {
       value: [
         {
           name: 'analytics', transport: 'stdio', connected: true, toolCount: 2, uiToolCount: 1, source: 'yaml', authKind: 'none',
+          // The UI needs to know a cordis.patch.yml entry exists before offering Remove.
+          yamlDefined: true,
           yamlImportBlocker: 'Local (stdio) servers must stay in cordis.patch.yml',
         },
       ],

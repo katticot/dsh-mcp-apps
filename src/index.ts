@@ -181,9 +181,14 @@ export function apply(ctx: Context, config: Config) {
               await pool.waitForInitialSync()
               return {
                 ok: true as const,
-                value: pool.getStatusSnapshot().map(item => (
-                  yamlServerNames.has(item.name) ? { ...item, yamlImportBlocker: yamlImportBlocker(yamlConfigs[item.name]) } : item
-                )),
+                value: pool.getStatusSnapshot().map(item => ({
+                  ...item,
+                  // Reported from the immutable set: an imported server is
+                  // `source: 'ui'` but still has a cordis.patch.yml entry, so
+                  // the UI must not offer a removal the host will refuse.
+                  ...(yamlDefinedNames.has(item.name) ? { yamlDefined: true } : {}),
+                  ...(yamlServerNames.has(item.name) ? { yamlImportBlocker: yamlImportBlocker(yamlConfigs[item.name]) } : {}),
+                })),
               }
             }
 

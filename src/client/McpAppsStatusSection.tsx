@@ -43,6 +43,8 @@ export interface ServerStatus {
   source?: ServerSource
   /** YAML servers only: `null` = can be imported into the UI, a string = why it must stay in cordis.patch.yml. */
   yamlImportBlocker?: string | null
+  /** True when cordis.patch.yml still defines this name, including after import: removal is refused. */
+  yamlDefined?: boolean
   authKind?: AuthKind
   oauth?: { state: OAuthState; grantType?: OAuthGrantType }
 }
@@ -151,6 +153,7 @@ export function parseServerStatus(value: unknown): ServerStatus | null {
     ...(item.yamlImportBlocker === null || typeof item.yamlImportBlocker === 'string'
       ? { yamlImportBlocker: item.yamlImportBlocker }
       : {}),
+    ...(item.yamlDefined === true ? { yamlDefined: true } : {}),
     authKind,
     oauth,
   }

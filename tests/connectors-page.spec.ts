@@ -243,6 +243,73 @@ describe('ConnectorsPage & AddConnectorModal', () => {
     expect(call).toHaveBeenCalledWith('/api', 'mcp-apps/servers/remove', { server: 'linear' })
   })
 
+  it('blocks Remove for an imported connector whose YAML entry still exists', async () => {
+    const call = vi.fn(async (_: string, endpoint: string): Promise<any> => {
+      if (endpoint === 'mcp-apps/servers/status') {
+        return {
+          ok: true as const,
+          value: [{
+            name: 'imported',
+            transport: 'streamable-http',
+            connected: true,
+            toolCount: 1,
+            uiToolCount: 0,
+            source: 'ui',
+            authKind: 'none',
+            yamlDefined: true,
+          }],
+        }
+      }
+      if (endpoint === 'mcp-apps/servers/config') return { ok: true as const, value: [] }
+      return { ok: true as const, value: [] }
+    })
+    await renderPage(call)
+
+    await act(async () => {
+      ;(container!.querySelector('[data-mcp-apps-menu-trigger="imported"]') as HTMLButtonElement).click()
+    })
+
+    const blocked = container!.querySelector('[data-mcp-apps-remove-blocked="imported"]')
+    expect(blocked?.getAttribute('aria-disabled')).toBe('true')
+    expect(blocked?.getAttribute('title')).toContain('cordis.patch.yml')
+    // No actionable Remove button that the host would refuse.
+    const removeButtons = Array.from(container!.querySelectorAll('[data-mcp-apps-menu="imported"] button'))
+      .filter(b => b.textContent === 'Remove')
+    expect(removeButtons).toHaveLength(0)
+  })
+
+  it('saves a dynamic-registration connector directly when the host has externalUrl', async () => {
+    const call = vi.fn(async (_: string, endpoint: string): Promise<any> => {
+      if (endpoint === 'mcp-apps/servers/status') return { ok: true as const, value: [] }
+      if (endpoint === 'mcp-apps/servers/probe') {
+        return { ok: true as const, value: { ok: true, transport: 'streamable-http', auth: 'oauth-dcr', hasExternalUrl: true } }
+      }
+      if (endpoint === 'mcp-apps/servers/upsert') return { ok: true as const, value: { server: { name: 'my-oauth' } } }
+      return { ok: true as const, value: [] }
+    })
+    await renderPage(call)
+
+    await act(async () => {
+      ;(container!.querySelector('[data-mcp-apps-add-connector]') as HTMLButtonElement).click()
+    })
+    const modal = container!.querySelector('[data-mcp-apps-connector-modal]')!
+    await act(async () => {
+      setInputValue(modal.querySelector('#dsh-mcp-connector-name') as HTMLInputElement, 'my-oauth')
+      setInputValue(modal.querySelector('#dsh-mcp-connector-url') as HTMLInputElement, 'https://mcp.example.com/mcp')
+    })
+    await act(async () => {
+      Array.from(modal.querySelectorAll('button')).find(b => b.textContent === 'Continue')!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(call).toHaveBeenCalledWith('/api', 'mcp-apps/servers/upsert', expect.objectContaining({
+      name: 'my-oauth',
+      oauth: true,
+    }))
+    expect(container!.querySelector('[data-mcp-apps-connector-modal]')).toBeNull()
+  })
+
   it('auto-slugifies Name, probes on Continue, and saves directly when auth is none', async () => {
     const call = vi.fn(async (_: string, endpoint: string): Promise<any> => {
       if (endpoint === 'mcp-apps/servers/status') return { ok: true as const, value: [] }
@@ -497,18 +564,91 @@ describe('ConnectorsPage & AddConnectorModal', () => {
     })
 
     const modal = container!.querySelector('[data-mcp-apps-connector-modal]')!
-    const saveBtn = Array.from(modal.querySelectorAll('button')).find(b => b.textContent === 'Save')!
+
+    // Stored headers are listed with an explicit escape hatch in OAuth modes.
+    expect(modal.querySelector('[data-mcp-apps-stored-headers]')).not.toBeNull()
+
+    // Switching to dynamic registration must still preserve them.
     await act(async () => {
-      saveBtn.click()
+      setInputValue(modal.querySelector('#dsh-mcp-connector-auth') as HTMLSelectElement, 'oauth-dcr')
+    })
+    const saveBtn = () => Array.from(modal.querySelectorAll('button')).find(b => b.textContent === 'Save')!
+
+    await act(async () => {
+      saveBtn().click()
       await Promise.resolve()
     })
 
     // A connector carrying both headers and OAuth must not lose its headers just
-    // because the dialog re-opened in an OAuth mode.
+    // because the dialog re-opened in an OAuth mode and the auth mode changed.
     expect(call).toHaveBeenCalledWith('/api', 'mcp-apps/servers/upsert', expect.objectContaining({
       name: 'mixed',
       headers: { 'X-Api-Key': '', Authorization: '' },
       preserveHeaderKeys: ['X-Api-Key', 'Authorization'],
+      oauth: true,
+    }))
+  })
+
+  it('drops only the stored header the user removes in an OAuth mode', async () => {
+    const call = vi.fn(async (_: string, endpoint: string): Promise<any> => {
+      if (endpoint === 'mcp-apps/servers/status') {
+        return {
+          ok: true as const,
+          value: [{
+            name: 'mixed',
+            transport: 'streamable-http',
+            connected: false,
+            toolCount: 0,
+            uiToolCount: 0,
+            source: 'ui',
+            authKind: 'oauth',
+            oauth: { state: 'unauthenticated', grantType: 'authorization_code' },
+          }],
+        }
+      }
+      if (endpoint === 'mcp-apps/servers/config') {
+        return {
+          ok: true as const,
+          value: [{
+            name: 'mixed',
+            transport: 'streamable-http',
+            url: 'https://mcp.example.com/mcp',
+            headers: { 'X-Api-Key': '', Authorization: '' },
+            secretKeys: ['X-Api-Key', 'Authorization'],
+            oauth: { grantType: 'authorization_code', clientId: 'cid-1', hasClientSecret: true },
+            allowAppToolCalls: 'deny',
+            enableTasks: false,
+            hasExternalUrl: true,
+          }],
+        }
+      }
+      if (endpoint === 'mcp-apps/servers/upsert') return { ok: true as const, value: { server: {} } }
+      return { ok: true as const, value: [] }
+    })
+    await renderPage(call)
+
+    await act(async () => {
+      ;(container!.querySelector('[data-mcp-apps-menu-trigger="mixed"]') as HTMLButtonElement).click()
+    })
+    await act(async () => {
+      Array.from(container!.querySelectorAll<HTMLButtonElement>('[data-mcp-apps-menu="mixed"] button'))
+        .find(b => b.textContent === 'Edit')!
+        .click()
+    })
+
+    const modal = container!.querySelector('[data-mcp-apps-connector-modal]')!
+    await act(async () => {
+      ;(modal.querySelector('[data-mcp-apps-toggle-header="X-Api-Key"]') as HTMLButtonElement).click()
+    })
+    await act(async () => {
+      Array.from(modal.querySelectorAll('button')).find(b => b.textContent === 'Save')!.click()
+      await Promise.resolve()
+    })
+
+    expect(call).toHaveBeenCalledWith('/api', 'mcp-apps/servers/upsert', expect.objectContaining({
+      name: 'mixed',
+      headers: { Authorization: '' },
+      preserveHeaderKeys: ['Authorization'],
     }))
   })
 

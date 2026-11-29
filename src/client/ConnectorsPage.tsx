@@ -393,6 +393,7 @@ export function ConnectorsPage({ connection, on, showPluginAttribution }: Connec
       {deleteTarget ? (
         <DeleteConfirmDialog
           targetName={deleteTarget}
+          yamlDefined={Boolean(servers?.find(s => s.name === deleteTarget)?.yamlDefined)}
           deleting={deleting}
           error={deleteError}
           onCancel={() => {
@@ -408,12 +409,14 @@ export function ConnectorsPage({ connection, on, showPluginAttribution }: Connec
 
 function DeleteConfirmDialog({
   targetName,
+  yamlDefined,
   deleting,
   error,
   onCancel,
   onConfirm,
 }: {
   targetName: string
+  yamlDefined?: boolean
   deleting: boolean
   error: string | null
   onCancel: () => void
@@ -475,7 +478,9 @@ function DeleteConfirmDialog({
           Remove connector &ldquo;{targetName}&rdquo;?
         </h3>
         <p style={{ margin: '0 0 14px 0', fontSize: 12, color: 'var(--dsw-alias-label-secondary, #4b5563)', lineHeight: 1.45 }}>
-          This will disconnect the server, remove its saved configuration, and clear any stored OAuth tokens.
+          {yamlDefined
+            ? 'This disconnects the server, removes its saved configuration, and clears stored OAuth tokens. The cordis.patch.yml entry stays, so delete that entry too or the server returns as a YAML server on the next start.'
+            : 'This will disconnect the server, remove its saved configuration, and clear any stored OAuth tokens.'}
         </p>
         {error ? (
           <div style={{ ...ERROR_BANNER_STYLE, marginBottom: 12 }} role="alert">{error}</div>
@@ -834,7 +839,19 @@ function ConnectorRow({
                   Import to UI
                 </button>
               ) : null}
-              {isUiSource ? (
+              {isUiSource && server.yamlDefined ? (
+                <div
+                  role="menuitem"
+                  aria-disabled="true"
+                  title="Defined in cordis.patch.yml — delete that entry before removing it here"
+                  className="mcpConnMenuItem"
+                  style={{ ...MENU_ITEM_STYLE, opacity: 0.55, cursor: 'not-allowed' }}
+                  data-mcp-apps-remove-blocked={server.name}
+                >
+                  Remove (YAML entry first)
+                </div>
+              ) : null}
+              {isUiSource && !server.yamlDefined ? (
                 <button
                   type="button"
                   role="menuitem"
