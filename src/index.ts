@@ -441,6 +441,16 @@ export function apply(ctx: Context, config: Config) {
               if (params.elicitation === 'url' || params.elicitation === 'all') {
                 return failure('forbidden', 'URL elicitation is not permitted for UI-managed servers')
               }
+              if (params.elicitation !== undefined && params.elicitation !== 'deny' && params.elicitation !== 'form') {
+                return failure('bad-request', 'elicitation must be "deny" or "form"')
+              }
+              if (params.allowAppMessages !== undefined && params.allowAppMessages !== 'deny' && params.allowAppMessages !== 'approve') {
+                return failure('bad-request', 'allowAppMessages must be "deny" or "approve"')
+              }
+              if (params.maxMessageBytes !== undefined
+                && (typeof params.maxMessageBytes !== 'number' || !Number.isFinite(params.maxMessageBytes) || params.maxMessageBytes < 1)) {
+                return failure('bad-request', 'maxMessageBytes must be a positive number')
+              }
 
               const rawUrl = typeof params.url === 'string' ? params.url.trim() : ''
               if (!rawUrl) return failure('bad-request', 'Missing url parameter')
@@ -536,6 +546,15 @@ export function apply(ctx: Context, config: Config) {
 
                 const allowAppToolCalls = params.allowAppToolCalls === 'approve' ? 'approve' as const : 'deny' as const
                 const enableTasks = params.enableTasks === true
+                // Omitted Tier A fields keep their stored value so older clients cannot reset them.
+                const allowAppMessages = (params.allowAppMessages ?? existing?.allowAppMessages) === 'deny' ? 'deny' as const : 'approve' as const
+                const elicitation = (params.elicitation ?? existing?.elicitation) === 'deny' ? 'deny' as const : 'form' as const
+                const maxMessageBytes = params.maxMessageBytes !== undefined
+                  ? Math.floor(params.maxMessageBytes as number)
+                  : existing?.maxMessageBytes
+                const reconnectOptions = params.reconnectOptions !== undefined
+                  ? params.reconnectOptions
+                  : existing?.reconnectOptions
                 const shouldClearOAuth = originChanged || (Boolean(existing?.oauth) && nextOAuth === undefined)
 
                 const candidateConfig: RemoteServerConfig = {
@@ -545,8 +564,10 @@ export function apply(ctx: Context, config: Config) {
                   ...(nextOAuth !== undefined ? { oauth: nextOAuth } : {}),
                   ...(toolCallTimeoutMs !== undefined ? { toolCallTimeoutMs } : {}),
                   allowAppToolCalls,
-                  allowAppMessages: 'approve',
-                  elicitation: 'form',
+                  allowAppMessages,
+                  elicitation,
+                  ...(maxMessageBytes !== undefined ? { maxMessageBytes } : {}),
+                  ...(reconnectOptions !== undefined ? { reconnectOptions: reconnectOptions as RemoteServerConfig['reconnectOptions'] } : {}),
                   enableTasks,
                   allowedPermissions: [],
                   allowedVars: [],

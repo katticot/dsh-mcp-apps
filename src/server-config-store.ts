@@ -32,7 +32,11 @@ export interface MaskedUiServerConfig {
   oauth?: true | MaskedOAuthConfig
   toolCallTimeoutMs?: number
   allowAppToolCalls: 'deny' | 'approve'
+  allowAppMessages: 'deny' | 'approve'
+  elicitation: 'deny' | 'form'
   enableTasks: boolean
+  maxMessageBytes?: number
+  reconnectOptions?: ReconnectOptions
   hasExternalUrl?: boolean
 }
 
@@ -119,7 +123,8 @@ function sanitizeReconnectOptions(raw: unknown): ReconnectOptions | undefined {
  * Used on both writes (`upsert`) and reads from disk so a hand-edited
  * `servers.json` cannot escalate privileges (no `stdio`, no `allowedVars`,
  * no `allowAppToolCalls: 'allow'`, no `allowAppMessages: 'allow'`, no URL
- * elicitation, no `allowedPermissions`).
+ * elicitation, no `allowedPermissions`). Tier A settings that only restrict or
+ * tune (`deny`/`approve`/`form`, timeouts, reconnect, message size) are kept.
  */
 export function sanitizeUiServerConfig(raw: unknown): RemoteServerConfig | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
@@ -133,6 +138,11 @@ export function sanitizeUiServerConfig(raw: unknown): RemoteServerConfig | null 
     ? Math.floor(obj.toolCallTimeoutMs)
     : undefined
   const allowAppToolCalls: 'deny' | 'approve' = obj.allowAppToolCalls === 'approve' ? 'approve' : 'deny'
+  const allowAppMessages: 'deny' | 'approve' = obj.allowAppMessages === 'deny' ? 'deny' : 'approve'
+  const elicitation: 'deny' | 'form' = obj.elicitation === 'deny' ? 'deny' : 'form'
+  const maxMessageBytes = typeof obj.maxMessageBytes === 'number' && Number.isFinite(obj.maxMessageBytes) && obj.maxMessageBytes >= 1
+    ? Math.floor(obj.maxMessageBytes)
+    : undefined
   const reconnectOptions = sanitizeReconnectOptions(obj.reconnectOptions)
 
   return {
@@ -142,8 +152,9 @@ export function sanitizeUiServerConfig(raw: unknown): RemoteServerConfig | null 
     ...(oauth !== undefined ? { oauth } : {}),
     ...(toolCallTimeoutMs !== undefined ? { toolCallTimeoutMs } : {}),
     allowAppToolCalls,
-    allowAppMessages: 'approve',
-    elicitation: 'form',
+    allowAppMessages,
+    elicitation,
+    ...(maxMessageBytes !== undefined ? { maxMessageBytes } : {}),
     enableTasks: obj.enableTasks === true,
     allowedPermissions: [],
     allowedVars: [],
@@ -184,7 +195,11 @@ export function maskUiServerConfig(name: string, config: RemoteServerConfig): Ma
     ...(oauth !== undefined ? { oauth } : {}),
     ...(config.toolCallTimeoutMs !== undefined ? { toolCallTimeoutMs: config.toolCallTimeoutMs } : {}),
     allowAppToolCalls: config.allowAppToolCalls === 'approve' ? 'approve' : 'deny',
+    allowAppMessages: config.allowAppMessages === 'deny' ? 'deny' : 'approve',
+    elicitation: config.elicitation === 'deny' ? 'deny' : 'form',
     enableTasks: config.enableTasks === true,
+    ...(config.maxMessageBytes !== undefined ? { maxMessageBytes: config.maxMessageBytes } : {}),
+    ...(config.reconnectOptions && Object.keys(config.reconnectOptions).length > 0 ? { reconnectOptions: { ...config.reconnectOptions } } : {}),
   }
 }
 
