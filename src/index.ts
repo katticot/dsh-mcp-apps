@@ -395,7 +395,8 @@ export function apply(ctx: Context, config: Config) {
 
             case 'servers/config': {
               const uiServers = configStore.list()
-              const hasExternalUrl = Boolean(effectiveConfig.externalUrl)
+              // Browser OAuth no longer needs `externalUrl`: the host-owned loopback listener covers it.
+              const hasExternalUrl = true
               const configs = Object.entries(uiServers)
                 .filter(([srvName]) => !yamlServerNames.has(srvName))
                 .map(([srvName, srvCfg]) => ({
@@ -715,6 +716,8 @@ export function apply(ctx: Context, config: Config) {
       notifyUiToolsChanged()
       return { status: 200, html: OAUTH_CALLBACK_HTML('Authorization complete. You can close this window.') }
     }
+
+    pool.setOAuthCallbackHandler(handleOAuthCallback)
 
     // Hit by a real browser navigation from the authorization server, not
     // by the app's own RPC client — a plain GET returning HTML, not a JSON
