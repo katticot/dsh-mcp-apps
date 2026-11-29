@@ -6,11 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.3.1] - 2026-11-29
 
-Follow-up to the 0.3.0 review: the connectors UI no longer offers actions the host refuses, and stored headers are visible and removable while an OAuth mode is selected.
+Follow-up to the 0.3.0 review — the connectors UI no longer offers actions the host refuses, and stored headers are visible and removable while an OAuth mode is selected — plus a hostable version of the all-in-one demo server.
 
 ### Added
 
 - **Per-header removal while an OAuth mode is selected.** A connector can carry both custom headers and OAuth (YAML import allows it), and the dialog now lists those stored headers with a `Remove`/`Keep` control. Removing one drops only that header on save; keeping it re-sends the masked value through `preserveHeaderKeys`. Previously the choice was all-or-nothing: keep every header, or switch to `none` and lose OAuth with it.
+- **The all-in-one demo server can be hosted.** `deploy/cloudflare-demo` ports the bundled demo to Cloudflare Workers (a Durable Object per MCP session, an auth Durable Object for tokens, and a storage-backed task store driven by alarms), so the OAuth `client_credentials` flow, form/URL/out-of-band (`-32042`) elicitation, and task status/cancel can be tried without running anything locally. The README documents the hosted endpoint, its public-demo caveat, and both local and self-hosted options; the local demo server, its smoke test, and the screenshot capture script are now tracked.
 
 ### Changed
 
