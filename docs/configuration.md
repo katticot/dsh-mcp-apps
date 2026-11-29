@@ -81,7 +81,7 @@ Plain `http://` is only allowed on loopback hosts (`localhost`, `127.0.0.1`, `::
 
 ### Remote OAuth — browser PKCE (full patch)
 
-Requires top-level `externalUrl` (never inferred from inbound `Host` headers) so DSH can construct the OAuth `redirect_uri`:
+Browser sign-in completes against a host-owned loopback listener (`127.0.0.1:53682`, ephemeral port fallback) by default. Set top-level `externalUrl` when the browser runs on another machine — it is never inferred from inbound `Host` headers, and it is what DSH uses to construct the OAuth `redirect_uri`:
 
 ```yaml
 - id: mcp-apps

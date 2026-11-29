@@ -228,7 +228,7 @@ const ServerNameSchema = Schema.string()
 export const Config: Schema<Config> = Schema.object({
   servers: Schema.dict(Schema.union([StdioSchema, RemoteSchema]).required(), ServerNameSchema).default({}).description('MCP servers to host, keyed by a name unique within this plugin.'),
   defaultTimeoutMs: Schema.number().min(1).default(30000).role('ms').description('Fallback tool-call timeout, in milliseconds, used by any server that does not set its own `toolCallTimeoutMs`.'),
-  externalUrl: Schema.string().pattern(REMOTE_URL_PATTERN).description('This DSH host\'s own externally reachable base URL, used to build the OAuth `redirect_uri` for any `oauth`-enabled server. Required for OAuth; never derived from an inbound request.'),
+  externalUrl: Schema.string().pattern(REMOTE_URL_PATTERN).description('This DSH host\'s own externally reachable base URL, used to build the OAuth `redirect_uri` for any `oauth`-enabled server. Needed only when the browser runs on another machine — otherwise a host-owned loopback listener (`127.0.0.1:53682`) supplies the redirect base. Never derived from an inbound request.'),
 })
 
 import { DSH_ENV_PREFIX, SENSITIVE_ENV_PATTERN } from '@deepseek-ai/dsh-subprocess'

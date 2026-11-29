@@ -27,7 +27,7 @@ pnpm build
 ```
 
 ### What This Protects Against
-* **`tests/oauth-server-pool.spec.ts`**: Pins the critical security fix that `redirect_uri` is constructed **exclusively from `Config.externalUrl`** and remains identical across both Dynamic Client Registration (RFC 7591), `/oauth/authorize`, and token exchange (`/oauth/token`).
+* **`tests/oauth-server-pool.spec.ts`**: Pins the critical security fix that `redirect_uri` is constructed **exclusively from `Config.externalUrl`** or the host-owned loopback listener — never from a request — and remains identical across both Dynamic Client Registration (RFC 7591), `/oauth/authorize`, and token exchange (`/oauth/token`).
 * **`tests/oauth-token-store.spec.ts`**: Verifies atomic writes, directory creation with `0700`, file creation with `0600`, and automatic chmod enforcement on pre-existing loose files.
 
 ---
@@ -36,10 +36,9 @@ pnpm build
 
 These checks verify error handling, origin isolation, and file permissions without requiring a full IdP flow:
 
-### 1. Mandatory `externalUrl` Check
-Configure a server in `cordis.patch.yml` with `oauth: true` but omit `externalUrl`. Triggering `/api/mcp-apps/oauth/authorize` must fail immediately with:
-> `OAuth requires 'externalUrl' to be configured on this plugin`
-It must not hang or silently fall back to request headers.
+### 1. Loopback Callback When `externalUrl` Is Unset
+Configure a server in `cordis.patch.yml` with `oauth: true` and no `externalUrl`. Triggering `/api/mcp-apps/oauth/authorize` must return an authorize URL whose `redirect_uri` points at the host-owned loopback listener (`http://127.0.0.1:53682/api/mcp-apps/oauth/callback?server=…`, or an ephemeral port if 53682 is taken).
+It must never build the callback from request headers. With `externalUrl` set, that base must win over loopback.
 
 ### 2. Host Header Injection Immunity
 With `externalUrl: 'http://localhost:3080'` configured, trigger an authorization request while spoofing the `Host` header:

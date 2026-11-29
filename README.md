@@ -118,7 +118,7 @@ For full internals (CSP synthesis, handshake buffering, tool fingerprinting, ant
 - **Remote connection rejected**: Plain `http://` is loopback-only (`localhost`, `127.0.0.1`, `::1`); use `https://` elsewhere.
 - **Duplicate plugin crash on load**: Remove any legacy `- insert:` block for `dsh-mcp-apps` (see [Migrating from 0.2.2 or Earlier](docs/configuration.md#migrating-from-022-or-earlier)) and verify with `pnpm dlx @deepseek-ai/dsh@0.2.1-rc.5 --profile web --dump-config`.
 - **Peer incompatibility error**: `0.2.5+` requires DSH `^0.2.1-rc.5`; match your plugin and DSH versions using the table above.
-- **OAuth popup fails**: Ensure `externalUrl` is set in YAML and reachable by your browser; PKCE verifiers expire after 10 minutes. Clear `~/.dsh/mcp-apps/oauth/<server>.json` if `externalUrl` changed.
+- **OAuth popup fails**: sign-in completes against a loopback listener on this machine by default, so it only works from a browser on the DSH host; set `externalUrl` in YAML when using DSH from another device, and keep it reachable by that browser. PKCE verifiers expire after 10 minutes. Clear `~/.dsh/mcp-apps/oauth/<server>.json` if the callback address changed.
 
 ## Development & Testing
 
