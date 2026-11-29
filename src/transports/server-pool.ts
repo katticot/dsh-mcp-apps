@@ -42,6 +42,7 @@ import {
   type ProbeRemoteServerResult,
 } from './remote'
 import { OAuthTokenStore } from './oauth-token-store'
+import { OAuthLoopback, type OAuthCallbackHandler } from './oauth-loopback'
 import { ClientCredentialsOAuthProvider, RemoteOAuthProvider } from './oauth-provider'
 
 /** Replacement text for a redacted secret or a stripped URL query/fragment/userinfo. */
@@ -290,6 +291,9 @@ export class ServerPool {
   private lastErrors = new Map<string, string>()
   private oauthTokenStore = new OAuthTokenStore()
   private oauthProviders = new Map<string, RemoteOAuthProvider>()
+  private oauthCallbackHandler: OAuthCallbackHandler | undefined
+  private oauthLoopbackUrl: string | undefined
+  private readonly oauthLoopback = new OAuthLoopback(() => this.oauthCallbackHandler)
   private clientCredentialsProviders = new Map<string, ClientCredentialsOAuthProvider>()
   /** Set when a connect attempt against an oauth-enabled server's stored tokens throws `UnauthorizedError`; cleared on a successful connect or fresh tokens. Never holds a token value. */
   private oauthNeedsAuth = new Map<string, boolean>()
@@ -863,7 +867,7 @@ export class ServerPool {
       provider = new RemoteOAuthProvider(
         serverName,
         this.resolveOAuthOptions(serverName, options),
-        this.config.externalUrl ?? '',
+        () => this.config.externalUrl ?? this.oauthLoopbackUrl ?? '',
         this.oauthTokenStore
       )
       this.oauthProviders.set(serverName, provider)
@@ -936,14 +940,19 @@ export class ServerPool {
     if (resolveOAuthGrantType(serverConfig.oauth) === 'client_credentials') {
       throw new Error(`Server "${serverName}" uses the client_credentials grant, which has no browser authorization step`)
     }
-    if (!this.config.externalUrl) {
-      throw new Error('OAuth requires `externalUrl` to be configured on this plugin (see README.md#configure)')
-    }
+    // `externalUrl` (if set) wins; otherwise the host-owned loopback listener.
+    if (!this.config.externalUrl) this.oauthLoopbackUrl = await this.oauthLoopback.ensure()
     const oauth = serverConfig.oauth
 
     return this.withOAuthLock(serverName, async () => {
       const provider = this.getOrCreateAuthorizationCodeProvider(serverName, oauth)
       const fetchFn = serverConfig.source === 'ui' ? createSsrfGuardedFetch(fetch) : undefined
+
+      // A registration made for another callback address (e.g. the port changed) cannot be reused.
+      const registered = provider.clientInformation() as { redirect_uris?: string[] } | undefined
+      if (registered?.redirect_uris && !registered.redirect_uris.includes(provider.redirectUrl)) {
+        this.oauthTokenStore.clearClientInformation(serverName)
+      }
 
       const { authorizationServerUrl, authorizationServerMetadata, resourceMetadata } = await discoverOAuthServerInfo(
         serverConfig.url,
@@ -1193,7 +1202,8 @@ export class ServerPool {
   probeServer(url: string, signal?: AbortSignal): Promise<ProbeRemoteServerResult> {
     return probeRemoteServer(url, {
       signal,
-      hasExternalUrl: Boolean(this.config.externalUrl),
+      // The loopback listener makes browser OAuth available without `externalUrl`.
+      hasExternalUrl: true,
     })
   }
 
@@ -1214,7 +1224,13 @@ export class ServerPool {
     }))
   }
 
+  /** Registers the function that completes an OAuth redirect; served by the loopback listener. */
+  setOAuthCallbackHandler(handler: OAuthCallbackHandler): void {
+    this.oauthCallbackHandler = handler
+  }
+
   async stopAll(): Promise<void> {
+    await this.oauthLoopback.close()
     this.lifecycleController.abort()
     for (const controller of this.serverAbortControllers.values()) {
       controller.abort()

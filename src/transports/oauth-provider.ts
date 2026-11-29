@@ -37,18 +37,19 @@ export class RemoteOAuthProvider implements OAuthClientProvider {
   private readonly options: OAuthOptions
   private readonly store: OAuthTokenStore
   /** This DSH host's configured `externalUrl` (`Config.externalUrl`) — never derived from a request, since it's baked into dynamic client registration and must stay stable across authorize/callback/refresh. */
-  private readonly externalUrl: string
+  private readonly resolveBaseUrl: () => string
   private inFlightCodeVerifier: string | undefined
 
-  constructor(serverName: string, options: true | OAuthOptions, externalUrl: string, store: OAuthTokenStore = new OAuthTokenStore()) {
+  constructor(serverName: string, options: true | OAuthOptions, baseUrl: string | (() => string), store: OAuthTokenStore = new OAuthTokenStore()) {
     this.serverName = serverName
     this.options = options === true ? {} : options
-    this.externalUrl = externalUrl.replace(/\/$/, '')
+    // A getter lets the host-owned loopback address (known only after the listener starts) reach a provider created earlier.
+    this.resolveBaseUrl = typeof baseUrl === 'function' ? baseUrl : () => baseUrl
     this.store = store
   }
 
   get redirectUrl(): string {
-    return `${this.externalUrl}/api/mcp-apps/oauth/callback?server=${encodeURIComponent(this.serverName)}`
+    return `${this.resolveBaseUrl().replace(/\/$/, '')}/api/mcp-apps/oauth/callback?server=${encodeURIComponent(this.serverName)}`
   }
 
   get clientMetadata(): OAuthClientMetadata {

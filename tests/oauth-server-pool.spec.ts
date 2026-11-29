@@ -164,9 +164,29 @@ describe('ServerPool OAuth authorize/callback (redirect_uri derivation)', () => 
     }))
   })
 
-  it('rejects cleanly when externalUrl is not configured', async () => {
+  it('falls back to the host-owned loopback listener when externalUrl is not configured', async () => {
     const pool = new ServerPool({} as any, { servers: { srv: oauthServerConfig } }, toolManagerStub)
-    await expect(pool.getAuthorizeUrl('srv')).rejects.toThrow(/externalUrl/)
+    try {
+      await pool.getAuthorizeUrl('srv')
+      const { redirectUrl } = (startAuthorization as any).mock.calls.at(-1)[1]
+      expect(redirectUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/api\/mcp-apps\/oauth\/callback\?server=srv$/)
+    } finally {
+      await pool.stopAll()
+    }
+  })
+
+  it('uses the loopback address even when the provider was created before the listener started', async () => {
+    const pool = new ServerPool({} as any, { servers: { srv: oauthServerConfig } }, toolManagerStub)
+    try {
+      // Mirrors startServer(): the provider exists (with no callback address yet) before any authorize call.
+      ;(pool as any).getOrCreateAuthorizationCodeProvider('srv', oauthServerConfig.oauth)
+      await pool.getAuthorizeUrl('srv')
+      const re = /^http:\/\/127\.0\.0\.1:\d+\/api\/mcp-apps\/oauth\/callback\?server=srv$/
+      expect((startAuthorization as any).mock.calls.at(-1)[1].redirectUrl).toMatch(re)
+      expect((registerClient as any).mock.calls.at(-1)[1].clientMetadata.redirect_uris[0]).toMatch(re)
+    } finally {
+      await pool.stopAll()
+    }
   })
 
   it('completeOAuthCallback exchanges tokens using the same redirect_uri used for authorization', async () => {
