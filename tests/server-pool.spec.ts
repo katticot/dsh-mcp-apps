@@ -310,8 +310,8 @@ describe('ServerPool Lifecycle', () => {
 
     const snapshot = pool.getStatusSnapshot()
     expect(snapshot).toEqual([
-      { name: 'connected', transport: 'stdio', connected: true, toolCount: 3, uiToolCount: 1, lastError: undefined, tools: connectedSummaries },
-      { name: 'disconnected', transport: 'sse', connected: false, toolCount: 0, uiToolCount: 0, lastError: 'ECONNREFUSED', tools: [] },
+      { name: 'connected', transport: 'stdio', connected: true, toolCount: 3, uiToolCount: 1, lastError: undefined, tools: connectedSummaries, source: 'yaml', authKind: 'none' },
+      { name: 'disconnected', transport: 'sse', connected: false, toolCount: 0, uiToolCount: 0, lastError: 'ECONNREFUSED', tools: [], source: 'yaml', authKind: 'header' },
     ])
 
     const serialized = JSON.stringify(snapshot)

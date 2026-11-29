@@ -4,7 +4,7 @@ import type { ConnectionRpcResult, HostConnectionFetch } from '@deepseek-ai/dsh-
 import type { AgentRegistry } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ApprovalService, ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
-import { Config, normalizeAppMessagesSetting } from './config'
+import { Config, normalizeAppMessagesSetting, type RemoteServerConfig, type ServerConfig } from './config'
 import { validateAppMessageContent, appMessageProvenancePrefix, sanitizeProvenanceName } from './app-message'
 import { APP_MESSAGE_WINDOW_MS, MAX_APP_MESSAGES_PER_WINDOW } from './constants'
 import { ElicitationBroker } from './elicitation-store'
@@ -12,6 +12,14 @@ import { TaskStore } from './task-store'
 import { AppSessionStore } from './session-store'
 import { ServerToolManager, type ToolsService } from './tool-manager'
 import { ServerPool } from './transports/server-pool'
+import {
+  FORBIDDEN_SERVER_NAMES,
+  MAX_UI_SERVERS,
+  ServerConfigStore,
+  maskUiServerConfig,
+  validateServerName,
+} from './server-config-store'
+import { SsrfValidationError, validateRemoteUrl } from './transports/remote'
 
 export const name = 'mcp-apps'
 export const inject = ['tools', 'connection']
@@ -29,28 +37,40 @@ declare module '@deepseek-ai/cordis' {
 }
 
 export function apply(ctx: Context, config: Config) {
+  const configStore = new ServerConfigStore()
+  const yamlServerNames = new Set(Object.keys(config.servers ?? {}))
+  const mergedServers: Record<string, ServerConfig> = {}
+  for (const [srvName, srvCfg] of Object.entries(configStore.list())) {
+    if (!yamlServerNames.has(srvName)) {
+      mergedServers[srvName] = { ...srvCfg, source: 'ui' }
+    }
+  }
+  for (const [srvName, srvCfg] of Object.entries(config.servers ?? {})) {
+    mergedServers[srvName] = srvCfg.transport === 'stdio' ? srvCfg : { ...srvCfg, source: 'yaml' }
+  }
+  const effectiveConfig: Config = { ...config, servers: mergedServers }
+
   const sessionStore = new AppSessionStore()
   let approvalService: ApprovalService | undefined
   let agentsService: AgentRegistry | undefined
-  if (Object.values(config.servers).some(server =>
-    server.allowAppToolCalls === 'approve'
-    || normalizeAppMessagesSetting(server.allowAppMessages) === 'approve'
-  )) {
+  if (typeof ctx.inject === 'function') {
     ctx.inject(['approval'], serviceCtx => {
-      const service = serviceCtx.approval
+      const service = serviceCtx?.approval
+      if (!service) return
       approvalService = service
       return () => {
         if (approvalService === service) approvalService = undefined
       }
     })
+    ctx.inject(['agents'], serviceCtx => {
+      const service = serviceCtx?.agents
+      if (!service) return
+      agentsService = service
+      return () => {
+        if (agentsService === service) agentsService = undefined
+      }
+    })
   }
-  ctx.inject(['agents'], serviceCtx => {
-    const service = serviceCtx.agents
-    agentsService = service
-    return () => {
-      if (agentsService === service) agentsService = undefined
-    }
-  })
   const notifyUiToolsChanged = () => {
     try {
       ctx.emit('ui-tools/changed')
@@ -73,12 +93,32 @@ export function apply(ctx: Context, config: Config) {
     }
   }
   const elicitationBroker = new ElicitationBroker({
-    policyFor: serverName => config.servers[serverName]?.elicitation,
+    policyFor: serverName => effectiveConfig.servers[serverName]?.elicitation,
     onChanged: notifyElicitationChanged,
   })
   const taskStore = new TaskStore({ onChanged: notifyTasksChanged })
-  const toolManager = new ServerToolManager(ctx.tools, sessionStore, notifyUiToolsChanged, config.defaultTimeoutMs, elicitationBroker, taskStore)
-  const pool = new ServerPool(ctx, config, toolManager, elicitationBroker)
+  const toolManager = new ServerToolManager(ctx.tools, sessionStore, notifyUiToolsChanged, effectiveConfig.defaultTimeoutMs, elicitationBroker, taskStore)
+  const pool = new ServerPool(ctx, effectiveConfig, toolManager, elicitationBroker, sessionStore, taskStore)
+  const serverConfigLocks = new Map<string, Promise<unknown>>()
+  const withServerConfigLock = <T>(serverName: string, fn: () => Promise<T>): Promise<T> => {
+    const prior = serverConfigLocks.get(serverName)
+    let run: Promise<T>
+    if (prior) {
+      run = prior.then(fn, fn)
+    } else {
+      try {
+        run = fn()
+      } catch (err) {
+        run = Promise.reject(err)
+      }
+    }
+    const tail = run.then(
+      () => { if (serverConfigLocks.get(serverName) === tail) serverConfigLocks.delete(serverName) },
+      () => { if (serverConfigLocks.get(serverName) === tail) serverConfigLocks.delete(serverName) }
+    )
+    serverConfigLocks.set(serverName, tail)
+    return run
+  }
 
   // Single coordinated effect: manages RPC routing, server lifecycle, and in-flight draining
   ctx.effect(() => {
@@ -176,7 +216,7 @@ export function apply(ctx: Context, config: Config) {
                 return failure('forbidden', `Tool "${toolName}" is not permitted for this session`)
               }
 
-              const serverConfig = config.servers[session.serverName]
+              const serverConfig = effectiveConfig.servers[session.serverName]
               if (serverConfig?.allowAppToolCalls === 'approve') {
                 const currentApproval = approvalService
                 const currentAgents = agentsService
@@ -243,7 +283,7 @@ export function apply(ctx: Context, config: Config) {
               }
               const validated = validateAppMessageContent(params.content)
               if (!validated.ok) return failure('bad-request', validated.reason)
-              const serverConfig = config.servers[session.session.serverName]
+              const serverConfig = effectiveConfig.servers[session.session.serverName]
               const messagePolicy = normalizeAppMessagesSetting(serverConfig?.allowAppMessages)
               if (messagePolicy === 'deny') {
                 return failure('forbidden', 'App messages are disabled for this server')
@@ -339,6 +379,216 @@ export function apply(ctx: Context, config: Config) {
               }
             }
 
+            case 'servers/probe': {
+              const rawUrl = typeof params.url === 'string' ? params.url.trim() : ''
+              if (!rawUrl) return failure('bad-request', 'Missing url parameter')
+              try {
+                const probeResult = await pool.probeServer(rawUrl, signal)
+                return { ok: true as const, value: probeResult }
+              } catch (err) {
+                if (err instanceof SsrfValidationError) {
+                  return failure('bad-request', err.message)
+                }
+                return failure('internal-error', err instanceof Error ? err.message : String(err))
+              }
+            }
+
+            case 'servers/config': {
+              const uiServers = configStore.list()
+              const hasExternalUrl = Boolean(effectiveConfig.externalUrl)
+              const configs = Object.entries(uiServers)
+                .filter(([srvName]) => !yamlServerNames.has(srvName))
+                .map(([srvName, srvCfg]) => ({
+                  ...maskUiServerConfig(srvName, srvCfg),
+                  hasExternalUrl,
+                }))
+              return { ok: true as const, value: configs }
+            }
+
+            case 'servers/upsert': {
+              if (params.externalUrl !== undefined) {
+                return failure('forbidden', 'externalUrl can only be configured in cordis.patch.yml')
+              }
+              const srvName = typeof params.name === 'string' ? params.name.trim() : ''
+              try {
+                validateServerName(srvName)
+              } catch (err) {
+                return failure('bad-request', err instanceof Error ? err.message : String(err))
+              }
+              if (yamlServerNames.has(srvName)) {
+                return failure('forbidden', `Server "${srvName}" is configured in cordis.patch.yml and cannot be modified from the UI`)
+              }
+              if (params.transport === 'stdio' || params.command !== undefined) {
+                return failure('forbidden', 'stdio servers cannot be configured from the UI')
+              }
+              if (params.transport !== 'sse' && params.transport !== 'streamable-http') {
+                return failure('bad-request', 'Invalid transport; expected "streamable-http" or "sse"')
+              }
+              const transport = params.transport
+              if (Array.isArray(params.allowedVars) && params.allowedVars.length > 0) {
+                return failure('forbidden', 'allowedVars is not permitted for UI-managed servers')
+              }
+              if (Array.isArray(params.allowedPermissions) && params.allowedPermissions.length > 0) {
+                return failure('forbidden', 'allowedPermissions is not permitted for UI-managed servers')
+              }
+              if (params.allowAppToolCalls === 'allow' || params.allowAppToolCalls === true) {
+                return failure('forbidden', 'allowAppToolCalls cannot be set to "allow" for UI-managed servers')
+              }
+              if (params.allowAppMessages === 'allow' || params.allowAppMessages === true) {
+                return failure('forbidden', 'allowAppMessages cannot be set to "allow" for UI-managed servers')
+              }
+              if (params.elicitation === 'url' || params.elicitation === 'all') {
+                return failure('forbidden', 'URL elicitation is not permitted for UI-managed servers')
+              }
+
+              const rawUrl = typeof params.url === 'string' ? params.url.trim() : ''
+              if (!rawUrl) return failure('bad-request', 'Missing url parameter')
+
+              return withServerConfigLock(srvName, async () => {
+                let parsedNewUrl: URL
+                try {
+                  parsedNewUrl = await validateRemoteUrl(rawUrl)
+                } catch (err) {
+                  return failure('bad-request', err instanceof Error ? err.message : String(err))
+                }
+                const existing = configStore.get(srvName)
+                if (!existing && Object.keys(configStore.list()).length >= MAX_UI_SERVERS) {
+                  return failure('bad-request', `Maximum number of UI-managed servers (${MAX_UI_SERVERS}) reached`)
+                }
+
+                let originChanged = false
+                if (existing) {
+                  try {
+                    originChanged = new URL(existing.url).origin !== parsedNewUrl.origin
+                  } catch {
+                    originChanged = true
+                  }
+                }
+
+                const preserveHeaderKeys = Array.isArray(params.preserveHeaderKeys)
+                  ? new Set(params.preserveHeaderKeys.filter((k): k is string => typeof k === 'string'))
+                  : undefined
+
+                let nextHeaders: Record<string, string> | undefined
+                if (params.headers !== undefined) {
+                  if (!params.headers || typeof params.headers !== 'object' || Array.isArray(params.headers)) {
+                    return failure('bad-request', 'headers must be a key-value object')
+                  }
+                  const resolved: Record<string, string> = {}
+                  for (const [k, v] of Object.entries(params.headers as Record<string, unknown>)) {
+                    if (!k || FORBIDDEN_SERVER_NAMES.has(k) || /[\r\n\0]/.test(k)) {
+                      return failure('bad-request', `Invalid header name "${k}"`)
+                    }
+                    if (typeof v !== 'string' || /[\r\n\0]/.test(v)) {
+                      return failure('bad-request', `Invalid value for header "${k}"`)
+                    }
+                    if (v.length > 0) {
+                      resolved[k] = v
+                    } else if (
+                      !originChanged
+                      && existing?.headers
+                      && Object.hasOwn(existing.headers, k)
+                      && (!preserveHeaderKeys || preserveHeaderKeys.has(k))
+                    ) {
+                      resolved[k] = existing.headers[k]!
+                    }
+                  }
+                  if (Object.keys(resolved).length > 0) nextHeaders = resolved
+                }
+
+                let nextOAuth: RemoteServerConfig['oauth']
+                if (params.oauth === true) {
+                  nextOAuth = true
+                } else if (params.oauth && typeof params.oauth === 'object' && !Array.isArray(params.oauth)) {
+                  const rawOAuth = params.oauth as Record<string, unknown>
+                  const grantType = rawOAuth.grantType === 'client_credentials' ? 'client_credentials' : 'authorization_code'
+                  const clientId = typeof rawOAuth.clientId === 'string' && rawOAuth.clientId.trim() ? rawOAuth.clientId.trim() : undefined
+                  const rawSecret = typeof rawOAuth.clientSecret === 'string' ? rawOAuth.clientSecret : undefined
+                  const preserveClientSecret = !originChanged && rawOAuth.preserveClientSecret !== false
+                  const existingSecret = existing?.oauth && existing.oauth !== true ? existing.oauth.clientSecret : undefined
+                  const clientSecret = rawSecret && rawSecret.length > 0
+                    ? rawSecret
+                    : (preserveClientSecret ? existingSecret : undefined)
+                  if (grantType === 'client_credentials' && (!clientId || !clientSecret)) {
+                    return failure('bad-request', 'client_credentials OAuth requires clientId and clientSecret')
+                  }
+                  const scopes = Array.isArray(rawOAuth.scopes)
+                    ? rawOAuth.scopes.filter((s): s is string => typeof s === 'string' && s.trim().length > 0).map(s => s.trim())
+                    : undefined
+                  nextOAuth = (!clientId && !clientSecret && (!scopes || scopes.length === 0) && grantType === 'authorization_code')
+                    ? true
+                    : {
+                        grantType,
+                        ...(clientId ? { clientId } : {}),
+                        ...(clientSecret ? { clientSecret } : {}),
+                        ...(scopes && scopes.length > 0 ? { scopes } : {}),
+                      }
+                }
+
+                let toolCallTimeoutMs: number | undefined
+                if (params.toolCallTimeoutMs !== undefined) {
+                  if (typeof params.toolCallTimeoutMs !== 'number' || !Number.isFinite(params.toolCallTimeoutMs) || params.toolCallTimeoutMs < 1) {
+                    return failure('bad-request', 'toolCallTimeoutMs must be a positive number')
+                  }
+                  toolCallTimeoutMs = Math.floor(params.toolCallTimeoutMs)
+                }
+
+                const allowAppToolCalls = params.allowAppToolCalls === 'approve' ? 'approve' as const : 'deny' as const
+                const enableTasks = params.enableTasks === true
+                const shouldClearOAuth = originChanged || (Boolean(existing?.oauth) && nextOAuth === undefined)
+
+                const candidateConfig: RemoteServerConfig = {
+                  transport,
+                  url: rawUrl,
+                  ...(nextHeaders ? { headers: nextHeaders } : {}),
+                  ...(nextOAuth !== undefined ? { oauth: nextOAuth } : {}),
+                  ...(toolCallTimeoutMs !== undefined ? { toolCallTimeoutMs } : {}),
+                  allowAppToolCalls,
+                  allowAppMessages: 'approve',
+                  elicitation: 'form',
+                  enableTasks,
+                  allowedPermissions: [],
+                  allowedVars: [],
+                  source: 'ui',
+                }
+
+                try {
+                  const saved = configStore.upsert(srvName, candidateConfig)
+                  await pool.upsertServer(srvName, saved, { clearOAuth: shouldClearOAuth })
+                  notifyUiToolsChanged()
+                  const status = pool.getStatusSnapshot().find(s => s.name === srvName)
+                  return { ok: true as const, value: { server: status } }
+                } catch (err) {
+                  return failure('bad-request', err instanceof Error ? err.message : String(err))
+                }
+              })
+            }
+
+            case 'servers/remove': {
+              const srvName = typeof params.server === 'string'
+                ? params.server.trim()
+                : typeof params.name === 'string'
+                  ? params.name.trim()
+                  : ''
+              try {
+                validateServerName(srvName)
+              } catch (err) {
+                return failure('bad-request', err instanceof Error ? err.message : String(err))
+              }
+              if (yamlServerNames.has(srvName)) {
+                return failure('forbidden', `Server "${srvName}" is configured in cordis.patch.yml and cannot be removed from the UI`)
+              }
+              return withServerConfigLock(srvName, async () => {
+                const removedFromStore = configStore.remove(srvName)
+                if (!removedFromStore && !Object.hasOwn(effectiveConfig.servers, srvName)) {
+                  return failure('not-found', `Server "${srvName}" not found`)
+                }
+                await pool.removeServer(srvName)
+                notifyUiToolsChanged()
+                return { ok: true as const, value: { removed: true } }
+              })
+            }
+
             case 'elicitation/list': {
               // Read-only, no session token: a pending elicitation is a
               // host-wide prompt the human must answer, and its snapshot is
@@ -397,7 +647,26 @@ export function apply(ctx: Context, config: Config) {
       }
     }
 
-    const endpoints = ['tools/list-ui', 'servers/status', 'resources/list', 'resources/read', 'resources/read-raw', 'tools/call', 'messages', 'oauth/authorize', 'oauth/disconnect', 'servers/retry', 'elicitation/list', 'elicitation/respond', 'tasks/list', 'tasks/cancel'] as const
+    const endpoints = [
+      'tools/list-ui',
+      'servers/status',
+      'servers/probe',
+      'servers/config',
+      'servers/upsert',
+      'servers/remove',
+      'resources/list',
+      'resources/read',
+      'resources/read-raw',
+      'tools/call',
+      'messages',
+      'oauth/authorize',
+      'oauth/disconnect',
+      'servers/retry',
+      'elicitation/list',
+      'elicitation/respond',
+      'tasks/list',
+      'tasks/cancel',
+    ] as const
     const unregisterPostRoutes = endpoints.map(endpoint => connectionFetch.register({
       path: `/api/mcp-apps/${endpoint}`,
       methods: ['POST'],
@@ -493,7 +762,7 @@ export function apply(ctx: Context, config: Config) {
       }
     }
 
-    if (config.externalUrl && typeof ctx.inject === 'function') {
+    if (effectiveConfig.externalUrl && typeof ctx.inject === 'function') {
       ctx.inject(['webServer'], (webCtx: any) => {
         unregisterWebServerRoute = registerOnWebServer(webCtx.webServer)
       })
