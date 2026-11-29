@@ -513,6 +513,38 @@ describe('Server Management, Probe, SSRF & Hot-Reload', () => {
       expect(JSON.stringify(cfgRes)).not.toContain('top-secret-token')
       expect(JSON.stringify(cfgRes)).not.toContain('csec-1')
 
+      // 2b. Same-origin edit that keeps only one stored header drops the other
+      const subsetRes = await call('servers/upsert', {
+        name: 'linear',
+        transport: 'streamable-http',
+        url: 'https://mcp.linear.app/v2/mcp',
+        headers: { Authorization: '' },
+        preserveHeaderKeys: ['Authorization'],
+        oauth: { grantType: 'authorization_code', clientId: 'cid-1', preserveClientSecret: true },
+      })
+      expect(subsetRes.ok).toBe(true)
+      expect(store.get('linear')?.headers).toEqual({ Authorization: 'Bearer top-secret-token' })
+
+      // and a save that omits a stored key entirely removes just that key
+      await call('servers/upsert', {
+        name: 'linear',
+        transport: 'streamable-http',
+        url: 'https://mcp.linear.app/v2/mcp',
+        headers: { 'X-Trace': '' },
+        preserveHeaderKeys: ['X-Trace'],
+        oauth: { grantType: 'authorization_code', clientId: 'cid-1', preserveClientSecret: true },
+      })
+      expect(store.get('linear')?.headers).toBeUndefined()
+
+      // restore the header so the masked-preserve case below starts from a known state
+      await call('servers/upsert', {
+        name: 'linear',
+        transport: 'streamable-http',
+        url: 'https://mcp.linear.app/v2/mcp',
+        headers: { Authorization: 'Bearer top-secret-token' },
+        oauth: { grantType: 'authorization_code', clientId: 'cid-1', preserveClientSecret: true },
+      })
+
       // 3. Same-origin edit (path change) with masked '' header and omitted clientSecret preserves both
       const sameOriginRes = await call('servers/upsert', {
         name: 'linear',

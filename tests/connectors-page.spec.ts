@@ -269,13 +269,24 @@ describe('ConnectorsPage & AddConnectorModal', () => {
       ;(container!.querySelector('[data-mcp-apps-menu-trigger="imported"]') as HTMLButtonElement).click()
     })
 
-    const blocked = container!.querySelector('[data-mcp-apps-remove-blocked="imported"]')
-    expect(blocked?.getAttribute('aria-disabled')).toBe('true')
-    expect(blocked?.getAttribute('title')).toContain('cordis.patch.yml')
-    // No actionable Remove button that the host would refuse.
-    const removeButtons = Array.from(container!.querySelectorAll('[data-mcp-apps-menu="imported"] button'))
-      .filter(b => b.textContent === 'Remove')
-    expect(removeButtons).toHaveLength(0)
+    const blocked = container!.querySelector('[data-mcp-apps-remove-blocked="imported"]') as HTMLButtonElement
+    // Focusable menuitem (keeps the roving Arrow/Home/End model) that is marked
+    // non-actionable and names the reason.
+    expect(blocked.tagName).toBe('BUTTON')
+    expect(blocked.getAttribute('aria-disabled')).toBe('true')
+    expect(blocked.getAttribute('title')).toContain('cordis.patch.yml')
+
+    await act(async () => {
+      blocked.click()
+      await Promise.resolve()
+    })
+
+    // Clicking explains the blocker instead of removing anything.
+    const dialog = container!.querySelector('[data-mcp-apps-delete-modal]')!
+    expect(dialog.textContent).toContain('cordis.patch.yml entry stays')
+    const confirm = Array.from(dialog.querySelectorAll('button')).find(b => b.textContent === 'Remove') as HTMLButtonElement
+    expect(confirm.disabled).toBe(true)
+    expect(call).not.toHaveBeenCalledWith('/api', 'mcp-apps/servers/remove', expect.anything())
   })
 
   it('saves a dynamic-registration connector directly when the host has externalUrl', async () => {
@@ -637,9 +648,13 @@ describe('ConnectorsPage & AddConnectorModal', () => {
     })
 
     const modal = container!.querySelector('[data-mcp-apps-connector-modal]')!
+    const toggle = modal.querySelector('[data-mcp-apps-toggle-header="X-Api-Key"]') as HTMLButtonElement
+    expect(toggle.getAttribute('aria-label')).toBe('Remove stored header X-Api-Key')
     await act(async () => {
-      ;(modal.querySelector('[data-mcp-apps-toggle-header="X-Api-Key"]') as HTMLButtonElement).click()
+      toggle.click()
     })
+    expect((modal.querySelector('[data-mcp-apps-toggle-header="X-Api-Key"]') as HTMLButtonElement).getAttribute('aria-label'))
+      .toBe('Keep stored header X-Api-Key')
     await act(async () => {
       Array.from(modal.querySelectorAll('button')).find(b => b.textContent === 'Save')!.click()
       await Promise.resolve()

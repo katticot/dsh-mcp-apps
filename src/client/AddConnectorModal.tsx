@@ -420,6 +420,14 @@ export function AddConnectorModal({ connection, mode, initialConfig, onClose, on
   }
 
   const removeHeaderRow = (id: number) => {
+    // Deleting a row for a stored header also drops it from the stored set, so
+    // switching to an OAuth mode cannot re-list (and silently re-send) a header
+    // the user just deleted from the header view.
+    const removed = headerEntries.find(item => item.id === id)
+    const removedKey = removed?.key.trim()
+    if (removedKey && Object.hasOwn(initialConfig?.headers ?? {}, removedKey)) {
+      setDroppedHeaderKeys(prev => prev.includes(removedKey) ? prev : [...prev, removedKey])
+    }
     setHeaderEntries(prev => prev.filter(item => item.id !== id))
   }
 
@@ -595,6 +603,7 @@ export function AddConnectorModal({ connection, mode, initialConfig, onClose, on
                         <button
                           type="button"
                           disabled={busy}
+                          aria-label={`${dropped ? 'Keep' : 'Remove'} stored header ${key}`}
                           onClick={() => setDroppedHeaderKeys(prev => dropped ? prev.filter(k => k !== key) : [...prev, key])}
                           className="mcpConnLink"
                           style={LINK_BTN_STYLE}

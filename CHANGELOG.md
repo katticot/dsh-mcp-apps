@@ -14,8 +14,7 @@ Follow-up to the 0.3.0 review: the connectors UI no longer offers actions the ho
 
 ### Changed
 
-- **`Remove` is blocked for a connector that still has a `cordis.patch.yml` entry**, including after import. `servers/status` reports `yamlDefined`, the menu shows a disabled "Remove (YAML entry first)" item with the reason, and the confirmation dialog says the YAML entry must also be deleted, instead of offering a removal that the host refuses.
-- **The delete dialog no longer promises a clean removal for such connectors.** For ordinary UI-managed servers the wording is unchanged.
+- **`Remove` is suppressed for a connector that still has a `cordis.patch.yml` entry**, including after import. `servers/status` reports `yamlDefined`, and the menu shows a "Remove (YAML entry first)" item that keeps the usual keyboard navigation but explains the blocker instead of removing: it opens a dialog stating the YAML entry must be deleted and disables its confirm button. Ordinary UI-managed servers behave as before.
 
 ### Fixed
 

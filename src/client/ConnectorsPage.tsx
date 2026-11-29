@@ -498,9 +498,10 @@ function DeleteConfirmDialog({
           <button
             type="button"
             onClick={onConfirm}
-            disabled={deleting}
+            disabled={deleting || yamlDefined}
             className="mcpConnPrimary"
             style={DANGER_BTN_STYLE}
+            title={yamlDefined ? 'Delete the cordis.patch.yml entry first' : undefined}
           >
             {deleting ? 'Removing…' : 'Remove'}
           </button>
@@ -840,16 +841,24 @@ function ConnectorRow({
                 </button>
               ) : null}
               {isUiSource && server.yamlDefined ? (
-                <div
+                // Stays a focusable menuitem so the roving Arrow/Home/End model
+                // keeps working, and opens the confirmation dialog, which is
+                // where the reason lives for keyboard and AT users.
+                <button
+                  type="button"
                   role="menuitem"
                   aria-disabled="true"
                   title="Defined in cordis.patch.yml — delete that entry before removing it here"
+                  onClick={() => {
+                    menuTriggerRef.current?.focus()
+                    onRemove()
+                  }}
                   className="mcpConnMenuItem"
-                  style={{ ...MENU_ITEM_STYLE, opacity: 0.55, cursor: 'not-allowed' }}
+                  style={{ ...MENU_ITEM_STYLE, opacity: 0.6 }}
                   data-mcp-apps-remove-blocked={server.name}
                 >
                   Remove (YAML entry first)
-                </div>
+                </button>
               ) : null}
               {isUiSource && !server.yamlDefined ? (
                 <button
