@@ -343,6 +343,7 @@ describe('Server Management, Probe, SSRF & Hot-Reload', () => {
     it('reports hasExternalUrl from config.externalUrl so remote-browser sign-in stays warned', async () => {
       vi.spyOn(ServerPool.prototype, 'startAll').mockResolvedValue(undefined)
       vi.spyOn(ServerPool.prototype, 'stopAll').mockResolvedValue(undefined)
+      vi.spyOn(ServerPool.prototype, 'upsertServer').mockResolvedValue(undefined as any)
 
       // The loopback listener is not remotely reachable, so it must not count.
       const withoutUrl = makeRpcHarness()
@@ -357,6 +358,7 @@ describe('Server Management, Probe, SSRF & Hot-Reload', () => {
     it('rejects header names and values containing control characters', async () => {
       vi.spyOn(ServerPool.prototype, 'startAll').mockResolvedValue(undefined)
       vi.spyOn(ServerPool.prototype, 'stopAll').mockResolvedValue(undefined)
+      vi.spyOn(ServerPool.prototype, 'upsertServer').mockResolvedValue(undefined as any)
       const { call } = makeRpcHarness()
       const base = { name: 'ctl', transport: 'streamable-http', url: 'https://mcp.example.com/mcp' }
 

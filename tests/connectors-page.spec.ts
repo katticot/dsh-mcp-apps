@@ -512,7 +512,8 @@ describe('ConnectorsPage & AddConnectorModal', () => {
     }))
   })
 
-  it('ignores stale out-of-order refresh responses', async () => {    let resolveSlow!: (v: any) => void
+  it('ignores stale out-of-order refresh responses', async () => {
+    let resolveSlow!: (v: any) => void
     const slow = new Promise(resolve => { resolveSlow = resolve })
     let statusCall = 0
     const listeners = new Map<string, () => void>()
