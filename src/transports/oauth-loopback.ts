@@ -112,6 +112,8 @@ export class OAuthLoopback {
     try {
       // Drain every bind, not just the first: an `ensure()` can land in the same
       // microtask one rejects in, and publishing that one would survive close().
+      // shortcut: capped at 8 drains, upgrade if concurrent ensure() during close
+      // becomes reachable from more than the single guarded caller it has today.
       for (let guard = 0; guard < 8 && this.starting; guard++) {
         const current = this.starting
         await current.catch(() => void 0)

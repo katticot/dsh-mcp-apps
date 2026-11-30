@@ -1269,6 +1269,9 @@ export class ServerPool {
     // nobody owns — port 53682 stays taken and the next start falls back to an
     // ephemeral port, silently invalidating stored client registrations.
     await this.oauthLoopback.close()
+    // The redirect base is dead from here on; leaving it cached would hand a
+    // stale address to any provider that outlives the pool.
+    this.oauthLoopbackUrl = undefined
 
     for (const [name, instance] of this.servers.entries()) {
       instance.client.onclose = undefined

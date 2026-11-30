@@ -410,6 +410,12 @@ describe('Server Management, Probe, SSRF & Hot-Reload', () => {
       releaseLock()
       await expect(authorize).rejects.toThrow(/was removed/)
       await Promise.allSettled([held])
+      // getAuthorizeUrl bound the loopback before it queued, and the cached base
+      // is dead once the pool stops: assert both, or this test holds 53682 for
+      // the rest of the process.
+      expect((pool as any).oauthLoopbackUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+      await pool.stopAll()
+      expect((pool as any).oauthLoopbackUrl).toBeUndefined()
       sessionStore.dispose()
     })
 

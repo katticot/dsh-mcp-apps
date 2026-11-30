@@ -224,7 +224,7 @@ export class ServerConfigStore {
   /** Names already reported, so a poll loop does not re-log the same drop. */
   private readonly reportedDrops = new Set<string>()
 
-  /** Names the entry, never the URL or a secret, and only once per process. */
+  /** Names the entry, never the URL or a secret, once per store instance. */
   private warnDropped(name: string, reason: string): void {
     if (this.reportedDrops.has(name)) return
     this.reportedDrops.add(name)

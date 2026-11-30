@@ -376,7 +376,9 @@ export function apply(ctx: Context, config: Config) {
                 const message = pool.sanitizeError(server, err)
                 // A shutdown mid-request is the same transient the route guard
                 // reports as `unavailable`; do not dress it up as internal.
-                if (message === 'This plugin is shutting down') return failure('unavailable', message)
+                if (message === 'This plugin is shutting down' || message === 'OAuth callback listener was closed while starting') {
+                  return failure('unavailable', message)
+                }
                 return failure('internal-error', message)
               }
             }
