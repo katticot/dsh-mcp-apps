@@ -1191,11 +1191,14 @@ export class ServerPool {
    */
   async removeServer(serverName: string): Promise<void> {
     this.abortServerInFlight(serverName)
-    return this.withServerLock(serverName, async () => {
+    // Takes the OAuth lock for the same reason `upsertServer` does: a
+    // concurrent `oauth/authorize` must not persist a fresh client
+    // registration and verifier for a server that is being deleted.
+    return this.withServerLock(serverName, () => this.withOAuthLock(serverName, async () => {
       await this.stopServerLocked(serverName)
       delete this.config.servers[serverName]
       this.clearOAuthState(serverName)
-    })
+    }))
   }
 
   /** Probes a remote MCP endpoint to detect transport and auth requirements. */
@@ -1232,7 +1235,6 @@ export class ServerPool {
   }
 
   async stopAll(): Promise<void> {
-    await this.oauthLoopback.close()
     this.lifecycleController.abort()
     for (const controller of this.serverAbortControllers.values()) {
       controller.abort()
@@ -1249,6 +1251,12 @@ export class ServerPool {
       ...this.serverLocks.values(),
       ...this.oauthLocks.values(),
     ])
+
+    // Closed only after the drain: an in-flight `getAuthorizeUrl` can call
+    // `oauthLoopback.ensure()`, and closing first would let it bind a listener
+    // nobody owns — port 53682 stays taken and the next start falls back to an
+    // ephemeral port, silently invalidating stored client registrations.
+    await this.oauthLoopback.close()
 
     for (const [name, instance] of this.servers.entries()) {
       instance.client.onclose = undefined

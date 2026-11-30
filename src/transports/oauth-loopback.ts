@@ -88,10 +88,14 @@ export class OAuthLoopback {
   }
 
   async close(): Promise<void> {
+    const starting = this.starting
+    this.starting = undefined
+    // `start()` publishes `baseUrl`/`server` only after its bind resolves, so
+    // await the in-flight bind first and clear/close whatever it produced.
+    if (starting) await starting.catch(() => void 0)
+    this.baseUrl = undefined
     const server = this.server
     this.server = undefined
-    this.baseUrl = undefined
-    this.starting = undefined
     if (!server) return
     await new Promise<void>(resolve => server.close(() => resolve()))
   }

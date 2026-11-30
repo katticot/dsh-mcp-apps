@@ -23,6 +23,18 @@ describe('OAuthLoopback', () => {
     expect(seen[0]).toContain('code=c')
   })
 
+  it('close() waits for an in-flight bind and leaves no listener behind', async () => {
+    const l = make(async () => ({ status: 200, html: '' }))
+    const pending = l.ensure()
+    await l.close()
+    const base = await pending
+    await expect(fetch(`${base}${OAUTH_CALLBACK_PATH}?server=s&code=c&state=x`)).rejects.toThrow()
+    // A later ensure() starts a fresh listener rather than reusing a stale base.
+    const again = await l.ensure()
+    expect(again).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+    expect((await fetch(`${again}${OAUTH_CALLBACK_PATH}?server=s&code=c&state=x`)).status).toBe(200)
+  })
+
   it('returns the same address on repeated ensure()', async () => {
     const l = make(async () => ({ status: 200, html: '' }))
     expect(await l.ensure()).toBe(await l.ensure())

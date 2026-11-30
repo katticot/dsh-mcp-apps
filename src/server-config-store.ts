@@ -9,6 +9,7 @@ import {
   type ReconnectOptions,
   type RemoteServerConfig,
 } from './config'
+import { validateRemoteUrlSyntax } from './transports/remote'
 
 export { FORBIDDEN_SERVER_NAMES, SERVER_NAME_REGEX }
 
@@ -131,6 +132,14 @@ export function sanitizeUiServerConfig(raw: unknown): RemoteServerConfig | null 
   const obj = raw as Record<string, unknown>
   if (obj.transport !== 'sse' && obj.transport !== 'streamable-http') return null
   if (typeof obj.url !== 'string' || obj.url.trim().length === 0) return null
+  // Same rule the import path and every transport apply, enforced on the read
+  // path too: a hand-edited servers.json must not smuggle in `http://` off
+  // loopback, embedded credentials, or a cloud-metadata host.
+  try {
+    validateRemoteUrlSyntax(obj.url.trim())
+  } catch {
+    return null
+  }
 
   const headers = sanitizeHeaders(obj.headers)
   const oauth = sanitizeOAuth(obj.oauth)

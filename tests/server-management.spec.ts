@@ -340,6 +340,70 @@ describe('Server Management, Probe, SSRF & Hot-Reload', () => {
       expect((await call('servers/import-yaml', { name: 'nope' })).ok).toBe(false)
     })
 
+    it('closes the OAuth loopback only after in-flight work drains, and remove takes the OAuth lock', async () => {
+      const ctx = { emit: vi.fn() } as any
+      const sessionStore = new AppSessionStore(60_000, 100, 0)
+      const taskStore = new TaskStore()
+      const toolManager = new ServerToolManager({ register: () => vi.fn() }, sessionStore, undefined, 30_000, undefined, taskStore)
+      const pool = new ServerPool(ctx, { servers: {} }, toolManager, undefined, sessionStore, taskStore)
+      const loopback = (pool as any).oauthLoopback
+      const closeSpy = vi.spyOn(loopback, 'close')
+
+      // Hold the OAuth lock the way an in-flight authorize would.
+      let releaseAuthorize!: () => void
+      const inFlight = (pool as any).withOAuthLock('srv', () => new Promise<void>(resolve => {
+        releaseAuthorize = resolve
+      }))
+
+      const stopping = pool.stopAll()
+      await Promise.resolve()
+      // Must not close the listener while an authorize could still ensure() it.
+      expect(closeSpy).not.toHaveBeenCalled()
+      releaseAuthorize()
+      await Promise.all([inFlight, stopping])
+      expect(closeSpy).toHaveBeenCalledOnce()
+
+      // removeServer takes the OAuth lock too, so a concurrent authorize cannot
+      // persist credentials for a server being deleted.
+      vi.spyOn(ServerPool.prototype as any, 'stopServerLocked').mockResolvedValue(undefined)
+      const pool2 = new ServerPool(ctx, { servers: { gone: { transport: 'streamable-http', url: 'https://mcp.example.com/mcp', source: 'ui' } as any } }, toolManager, undefined, sessionStore, taskStore)
+      let releaseLock!: () => void
+      const held = (pool2 as any).withOAuthLock('gone', () => new Promise<void>(resolve => { releaseLock = resolve }))
+      let removed = false
+      const removal = pool2.removeServer('gone').then(() => { removed = true })
+      await Promise.resolve()
+      expect(removed).toBe(false)
+      releaseLock()
+      await Promise.all([held, removal])
+      expect(removed).toBe(true)
+      sessionStore.dispose()
+    })
+
+    it('clears a stored maxRetries when the UI sends an explicit null', async () => {
+      vi.spyOn(ServerPool.prototype, 'startAll').mockResolvedValue(undefined)
+      vi.spyOn(ServerPool.prototype, 'stopAll').mockResolvedValue(undefined)
+      vi.spyOn(ServerPool.prototype, 'upsertServer').mockResolvedValue(undefined as any)
+      const { call } = makeRpcHarness()
+      const store = new ServerConfigStore()
+
+      await call('servers/upsert', {
+        name: 'retry',
+        transport: 'streamable-http',
+        url: 'https://mcp.example.com/mcp',
+        reconnectOptions: { maxRetries: 5, initialDelayMs: 250 },
+      })
+      expect(store.get('retry')?.reconnectOptions).toEqual({ maxRetries: 5, initialDelayMs: 250 })
+
+      await call('servers/upsert', {
+        name: 'retry',
+        transport: 'streamable-http',
+        url: 'https://mcp.example.com/mcp',
+        reconnectOptions: { maxRetries: null, initialDelayMs: 250 },
+      })
+      // maxRetries cleared, the untouched tuning value kept.
+      expect(store.get('retry')?.reconnectOptions).toEqual({ initialDelayMs: 250 })
+    })
+
     it('preserves only the stored headers named in preserveHeaderKeys', async () => {
       vi.spyOn(ServerPool.prototype, 'startAll').mockResolvedValue(undefined)
       vi.spyOn(ServerPool.prototype, 'stopAll').mockResolvedValue(undefined)

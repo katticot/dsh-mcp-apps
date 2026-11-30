@@ -137,6 +137,25 @@ describe('ServerConfigStore & getDshDataDir', () => {
     expect(sanitizeUiServerConfig({ transport: 'stdio', command: 'bash' })).toBeNull()
   })
 
+  it('drops stored servers whose URL the transports would refuse', () => {
+    const store = new ServerConfigStore()
+    mkdirSync(store.getDir(), { recursive: true, mode: 0o700 })
+    writeFileSync(store.getFilePath(), JSON.stringify({
+      version: 1,
+      servers: {
+        plain_http: { transport: 'streamable-http', url: 'http://evil.example.com/mcp' },
+        with_creds: { transport: 'streamable-http', url: 'https://user:pass@evil.example.com/mcp' },
+        metadata: { transport: 'streamable-http', url: 'https://169.254.169.254/latest/meta-data/' },
+        scheme: { transport: 'streamable-http', url: 'file:///etc/passwd' },
+        loopback_ok: { transport: 'streamable-http', url: 'http://127.0.0.1:4321/mcp' },
+        https_ok: { transport: 'streamable-http', url: 'https://mcp.example.com/mcp' },
+      },
+    }))
+    const list = store.list()
+    expect(Object.keys(list).sort()).toEqual(['https_ok', 'loopback_ok'])
+    expect(sanitizeUiServerConfig({ transport: 'sse', url: 'http://remote.example.com/sse' })).toBeNull()
+  })
+
   it('masks secrets cleanly in maskUiServerConfig', () => {
     const masked = maskUiServerConfig('notion', {
       transport: 'streamable-http',

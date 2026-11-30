@@ -683,6 +683,131 @@ describe('ConnectorsPage & AddConnectorModal', () => {
     }))
   })
 
+  it('keeps a header value typed in header mode when saving in an OAuth mode', async () => {
+    const call = vi.fn(async (_: string, endpoint: string): Promise<any> => {
+      if (endpoint === 'mcp-apps/servers/status') {
+        return {
+          ok: true as const,
+          value: [{
+            name: 'mixed',
+            transport: 'streamable-http',
+            connected: false,
+            toolCount: 0,
+            uiToolCount: 0,
+            source: 'ui',
+            authKind: 'none',
+          }],
+        }
+      }
+      if (endpoint === 'mcp-apps/servers/config') {
+        return {
+          ok: true as const,
+          value: [{
+            name: 'mixed',
+            transport: 'streamable-http',
+            url: 'https://mcp.example.com/mcp',
+            headers: {},
+            secretKeys: [],
+            allowAppToolCalls: 'deny',
+            enableTasks: false,
+            hasExternalUrl: true,
+          }],
+        }
+      }
+      if (endpoint === 'mcp-apps/servers/upsert') return { ok: true as const, value: { server: {} } }
+      return { ok: true as const, value: [] }
+    })
+    await renderPage(call)
+
+    await act(async () => {
+      ;(container!.querySelector('[data-mcp-apps-menu-trigger="mixed"]') as HTMLButtonElement).click()
+    })
+    await act(async () => {
+      Array.from(container!.querySelectorAll<HTMLButtonElement>('[data-mcp-apps-menu="mixed"] button'))
+        .find(b => b.textContent === 'Edit')!
+        .click()
+    })
+
+    const modal = container!.querySelector('[data-mcp-apps-connector-modal]')!
+    await act(async () => {
+      setInputValue(modal.querySelector('#dsh-mcp-connector-auth') as HTMLSelectElement, 'header')
+    })
+    // Type a value in header mode...
+    await act(async () => {
+      setInputValue(modal.querySelector('[aria-label="Header name"]') as HTMLInputElement, 'X-Trace')
+      setInputValue(modal.querySelector('[aria-label="Header value"]') as HTMLInputElement, 'abc123')
+    })
+    // ...then switch to dynamic registration and save.
+    await act(async () => {
+      setInputValue(modal.querySelector('#dsh-mcp-connector-auth') as HTMLSelectElement, 'oauth-dcr')
+    })
+    await act(async () => {
+      Array.from(modal.querySelectorAll('button')).find(b => b.textContent === 'Save')!.click()
+      await Promise.resolve()
+    })
+
+    expect(call).toHaveBeenCalledWith('/api', 'mcp-apps/servers/upsert', expect.objectContaining({
+      name: 'mixed',
+      headers: { 'X-Trace': 'abc123' },
+      oauth: true,
+    }))
+  })
+
+  it('sends an explicit null when the reconnect field is cleared', async () => {
+    const call = vi.fn(async (_: string, endpoint: string): Promise<any> => {
+      if (endpoint === 'mcp-apps/servers/status') {
+        return {
+          ok: true as const,
+          value: [{ name: 'retry', transport: 'streamable-http', connected: true, toolCount: 0, uiToolCount: 0, source: 'ui', authKind: 'none' }],
+        }
+      }
+      if (endpoint === 'mcp-apps/servers/config') {
+        return {
+          ok: true as const,
+          value: [{
+            name: 'retry',
+            transport: 'streamable-http',
+            url: 'https://mcp.example.com/mcp',
+            headers: {},
+            secretKeys: [],
+            allowAppToolCalls: 'deny',
+            enableTasks: false,
+            hasExternalUrl: true,
+            reconnectOptions: { maxRetries: 7 },
+          }],
+        }
+      }
+      if (endpoint === 'mcp-apps/servers/upsert') return { ok: true as const, value: { server: {} } }
+      return { ok: true as const, value: [] }
+    })
+    await renderPage(call)
+
+    await act(async () => {
+      ;(container!.querySelector('[data-mcp-apps-menu-trigger="retry"]') as HTMLButtonElement).click()
+    })
+    await act(async () => {
+      Array.from(container!.querySelectorAll<HTMLButtonElement>('[data-mcp-apps-menu="retry"] button'))
+        .find(b => b.textContent === 'Edit')!
+        .click()
+    })
+
+    const modal = container!.querySelector('[data-mcp-apps-connector-modal]')!
+    await act(async () => {
+      ;(Array.from(modal.querySelectorAll('button')).find(b => b.textContent?.includes('Advanced')) as HTMLButtonElement).click()
+    })
+    await act(async () => {
+      setInputValue(modal.querySelector('#dsh-mcp-connector-max-retries') as HTMLInputElement, '')
+    })
+    await act(async () => {
+      Array.from(modal.querySelectorAll('button')).find(b => b.textContent === 'Save')!.click()
+      await Promise.resolve()
+    })
+
+    expect(call).toHaveBeenCalledWith('/api', 'mcp-apps/servers/upsert', expect.objectContaining({
+      reconnectOptions: { maxRetries: null },
+    }))
+  })
+
   it('drops only the stored header the user removes in an OAuth mode', async () => {
     const call = vi.fn(async (_: string, endpoint: string): Promise<any> => {
       if (endpoint === 'mcp-apps/servers/status') {

@@ -261,6 +261,7 @@ export function AddConnectorModal({ connection, mode, initialConfig, onClose, on
 
     let parsedMaxRetries: number | undefined
     const trimmedRetries = maxRetriesInput.trim()
+    const clearedMaxRetries = trimmedRetries.length === 0
     if (trimmedRetries.length > 0) {
       const n = Number(trimmedRetries)
       if (!Number.isFinite(n) || n < 0) {
@@ -280,9 +281,19 @@ export function AddConnectorModal({ connection, mode, initialConfig, onClose, on
     const storedHeaderKeys = Object.keys(initialConfig?.headers ?? {})
     const keptStoredHeaderKeys = storedHeaderKeys.filter(k => !droppedHeaderKeys.includes(k))
     const preservesStoredHeaders = activeAuth !== 'header' && activeAuth !== 'none' && !originChanged
-    if (preservesStoredHeaders && keptStoredHeaderKeys.length > 0) {
-      headers = Object.fromEntries(keptStoredHeaderKeys.map(k => [k, '']))
-      preserveHeaderKeys.push(...keptStoredHeaderKeys)
+    if (preservesStoredHeaders) {
+      const merged: Record<string, string> = {}
+      for (const key of keptStoredHeaderKeys) {
+        merged[key] = ''
+        preserveHeaderKeys.push(key)
+      }
+      // A value typed while the header view was open must not be dropped just
+      // because the save happens in an OAuth mode.
+      for (const entry of headerEntries) {
+        const key = entry.key.trim()
+        if (key && entry.value.length > 0) merged[key] = entry.value
+      }
+      if (Object.keys(merged).length > 0) headers = merged
     }
     if (activeAuth === 'header') {
       headers = {}
@@ -348,7 +359,11 @@ export function AddConnectorModal({ connection, mode, initialConfig, onClose, on
         enableTasks,
         ...(parsedMaxRetries !== undefined
           ? { reconnectOptions: { ...(initialConfig?.reconnectOptions ?? {}), maxRetries: parsedMaxRetries } }
-          : {}),
+          : clearedMaxRetries && initialConfig?.reconnectOptions?.maxRetries !== undefined
+            // Emptying the field sends an explicit null so the host clears the
+            // stored value instead of inheriting it.
+            ? { reconnectOptions: { ...(initialConfig.reconnectOptions ?? {}), maxRetries: null } }
+            : {}),
       })
       if (!res.ok) {
         setError(res.error.message)
