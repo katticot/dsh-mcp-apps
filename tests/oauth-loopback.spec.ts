@@ -46,6 +46,26 @@ describe('OAuthLoopback', () => {
     expect(await l.ensure()).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
   })
 
+  it('drains overlapping ensure() calls so close() leaves nothing bound', async () => {
+    const l = make(async () => ({ status: 200, html: '' }))
+    const first = l.ensure()
+    const second = l.ensure()
+    // An ensure() that lands in the microtask the invalidated bind rejects in —
+    // i.e. while close() is still awaiting — must not publish a listener that
+    // survives close().
+    const late = first.catch(() => l.ensure())
+    await l.close()
+    await expect(late).rejects.toThrow(/closed while starting/)
+    // Both joined the same bind, and it was invalidated: neither may resolve.
+    await expect(first).rejects.toThrow(/closed while starting/)
+    await expect(second).rejects.toThrow(/closed while starting/)
+    expect((l as any).server).toBeUndefined()
+    expect((l as any).baseUrl).toBeUndefined()
+    expect((l as any).starting).toBeUndefined()
+    // ...and the port is genuinely free, not silently held.
+    expect(await l.ensure()).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+  })
+
   it('frees its port so a second listener can take it after close()', async () => {
     const first = make(async () => ({ status: 200, html: '' }), 0)
     const base = await first.ensure()

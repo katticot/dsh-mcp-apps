@@ -221,6 +221,16 @@ export class ServerConfigStore {
     return join(this.getDir(), 'servers.json')
   }
 
+  /** Names already reported, so a poll loop does not re-log the same drop. */
+  private readonly reportedDrops = new Set<string>()
+
+  /** Names the entry, never the URL or a secret, and only once per process. */
+  private warnDropped(name: string, reason: string): void {
+    if (this.reportedDrops.has(name)) return
+    this.reportedDrops.add(name)
+    console.warn(`mcp-apps: ignoring stored server "${name}" — ${reason}`)
+  }
+
   private ensureDir(): void {
     const dir = this.getDir()
     mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -236,10 +246,13 @@ export class ServerConfigStore {
         : {}
       const result: Record<string, RemoteServerConfig> = {}
       for (const [name, entry] of Object.entries(rawServers)) {
-        if (FORBIDDEN_SERVER_NAMES.has(name) || !SERVER_NAME_REGEX.test(name)) continue
+        if (FORBIDDEN_SERVER_NAMES.has(name) || !SERVER_NAME_REGEX.test(name)) {
+          this.warnDropped(name, 'invalid server name')
+          continue
+        }
         const sanitized = sanitizeUiServerConfig(entry)
         if (sanitized) result[name] = sanitized
-        else console.warn(`mcp-apps: ignoring stored server "${name}" — it violates the UI-managed server rules (transport, URL or privileged setting)`)
+        else this.warnDropped(name, 'violates the UI-managed server rules (transport, URL or privileged setting)')
       }
       return result
     } catch {

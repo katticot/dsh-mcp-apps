@@ -382,6 +382,37 @@ describe('Server Management, Probe, SSRF & Hot-Reload', () => {
       sessionStore.dispose()
     })
 
+    it('refuses to start an authorization after teardown or for a removed server', async () => {
+      const ctx = { emit: vi.fn() } as any
+      const sessionStore = new AppSessionStore(60_000, 100, 0)
+      const taskStore = new TaskStore()
+      const toolManager = new ServerToolManager({ register: () => vi.fn() }, sessionStore, undefined, 30_000, undefined, taskStore)
+      const oauthServer = {
+        transport: 'streamable-http' as const,
+        url: 'https://mcp.example.com/mcp',
+        oauth: true as const,
+        source: 'ui' as const,
+      }
+
+      // 1. After teardown nothing may bind a listener.
+      const stopped = new ServerPool(ctx, { servers: { srv: oauthServer } }, toolManager, undefined, sessionStore, taskStore)
+      vi.spyOn(ServerPool.prototype as any, 'stopServerLocked').mockResolvedValue(undefined)
+      await stopped.stopAll()
+      await expect(stopped.getAuthorizeUrl('srv')).rejects.toThrow(/shutting down/i)
+
+      // 2. An authorize that queued behind a removal must not re-persist state.
+      const pool = new ServerPool(ctx, { servers: { srv: oauthServer } }, toolManager, undefined, sessionStore, taskStore)
+      let releaseLock!: () => void
+      const held = (pool as any).withOAuthLock('srv', () => new Promise<void>(resolve => { releaseLock = resolve }))
+      const authorize = pool.getAuthorizeUrl('srv')
+      await Promise.resolve()
+      delete (pool as any).config.servers.srv
+      releaseLock()
+      await expect(authorize).rejects.toThrow(/was removed/)
+      await Promise.allSettled([held])
+      sessionStore.dispose()
+    })
+
     it('clears a stored maxRetries when the UI sends an explicit null', async () => {
       vi.spyOn(ServerPool.prototype, 'startAll').mockResolvedValue(undefined)
       vi.spyOn(ServerPool.prototype, 'stopAll').mockResolvedValue(undefined)

@@ -19,6 +19,8 @@ export class OAuthLoopback {
   private baseUrl: string | undefined
   /** Bumped by `close()` so a bind that was already in flight cannot publish. */
   private generation = 0
+  /** True while `close()` is draining binds; a start during it must not publish. */
+  private closing = false
 
   constructor(
     private readonly handler: () => OAuthCallbackHandler | undefined,
@@ -38,25 +40,31 @@ export class OAuthLoopback {
   private async start(): Promise<string> {
     const generation = ++this.generation
     const ports = this.preferredPort === 0 ? [0] : [this.preferredPort, 0]
+    let server: Server | undefined
     let lastError: unknown
+    // Bind first, decide after: an invalidation must not send the loop round
+    // once more and leave a second, immediately closed, listener behind.
     for (const port of ports) {
       try {
-        const server = await this.listen(port)
-        // `close()` may have landed while this bind was in flight; publishing the
-        // listener now would leave it bound with no way to reach it again.
-        if (generation !== this.generation) {
-          await new Promise<void>(resolve => server.close(() => resolve()))
-          throw new Error('OAuth callback listener was closed while starting')
-        }
-        this.server = server
-        const { port: bound } = server.address() as AddressInfo
-        this.baseUrl = `http://127.0.0.1:${bound}`
-        return this.baseUrl
+        server = await this.listen(port)
+        break
       } catch (err) {
         lastError = err
       }
     }
-    throw new Error(`Could not start the OAuth callback listener: ${lastError instanceof Error ? lastError.message : String(lastError)}`)
+    if (!server) {
+      throw new Error(`Could not start the OAuth callback listener: ${lastError instanceof Error ? lastError.message : String(lastError)}`)
+    }
+    // `close()` may have landed while this bind was in flight; publishing the
+    // listener now would leave it bound with no way to reach it again.
+    if (this.closing || generation !== this.generation) {
+      await new Promise<void>(resolve => server!.close(() => resolve()))
+      throw new Error('OAuth callback listener was closed while starting')
+    }
+    this.server = server
+    const { port: bound } = server.address() as AddressInfo
+    this.baseUrl = `http://127.0.0.1:${bound}`
+    return this.baseUrl
   }
 
   private listen(port: number): Promise<Server> {
@@ -97,18 +105,24 @@ export class OAuthLoopback {
   }
 
   async close(): Promise<void> {
-    // Invalidate any bind in flight first: `start()` checks the generation after
-    // its listen() resolves and closes itself instead of publishing.
+    // Invalidate any bind in flight first: `start()` checks `closing`/generation
+    // after its listen() resolves and closes itself instead of publishing.
     this.generation++
-    const starting = this.starting
-    // `starting` stays visible until it settles, so a concurrent `ensure()` joins
-    // this bind (and then sees it fail) rather than opening a second listener.
-    if (starting) await starting.catch(() => void 0)
-    this.starting = undefined
-    this.baseUrl = undefined
-    const server = this.server
-    this.server = undefined
-    if (!server) return
-    await new Promise<void>(resolve => server.close(() => resolve()))
+    this.closing = true
+    try {
+      // Drain every bind, not just the first: an `ensure()` can land in the same
+      // microtask one rejects in, and publishing that one would survive close().
+      for (let guard = 0; guard < 8 && this.starting; guard++) {
+        const current = this.starting
+        await current.catch(() => void 0)
+        if (this.starting === current) this.starting = undefined
+      }
+      this.baseUrl = undefined
+      const server = this.server
+      this.server = undefined
+      if (server) await new Promise<void>(resolve => server.close(() => resolve()))
+    } finally {
+      this.closing = false
+    }
   }
 }

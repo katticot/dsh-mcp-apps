@@ -373,7 +373,11 @@ export function apply(ctx: Context, config: Config) {
                 const authorizeUrl = await pool.getAuthorizeUrl(server)
                 return { ok: true as const, value: { authorizeUrl } }
               } catch (err) {
-                return failure('internal-error', pool.sanitizeError(server, err))
+                const message = pool.sanitizeError(server, err)
+                // A shutdown mid-request is the same transient the route guard
+                // reports as `unavailable`; do not dress it up as internal.
+                if (message === 'This plugin is shutting down') return failure('unavailable', message)
+                return failure('internal-error', message)
               }
             }
 

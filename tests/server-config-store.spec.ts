@@ -156,6 +156,31 @@ describe('ServerConfigStore & getDshDataDir', () => {
     expect(sanitizeUiServerConfig({ transport: 'sse', url: 'http://remote.example.com/sse' })).toBeNull()
   })
 
+  it('warns once per dropped stored server and never leaks its URL', () => {
+    const store = new ServerConfigStore()
+    mkdirSync(store.getDir(), { recursive: true, mode: 0o700 })
+    writeFileSync(store.getFilePath(), JSON.stringify({
+      version: 1,
+      servers: {
+        bad_url: { transport: 'streamable-http', url: 'http://evil.example.com/secret-path' },
+        'bad name!': { transport: 'streamable-http', url: 'https://ok.example.com/mcp' },
+        good: { transport: 'streamable-http', url: 'https://mcp.example.com/mcp' },
+      },
+    }))
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    store.list()
+    store.list()
+    const messages = warn.mock.calls.map(c => String(c[0]))
+    expect(messages.filter(m => m.includes('bad_url'))).toHaveLength(1)
+    expect(messages.filter(m => m.includes('bad name!'))).toHaveLength(1)
+    for (const m of messages) {
+      expect(m).not.toContain('evil.example.com')
+      expect(m).not.toContain('secret-path')
+    }
+    expect(Object.keys(store.list())).toEqual(['good'])
+    warn.mockRestore()
+  })
+
   it('masks secrets cleanly in maskUiServerConfig', () => {
     const masked = maskUiServerConfig('notion', {
       transport: 'streamable-http',
