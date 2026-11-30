@@ -576,15 +576,12 @@ export function apply(ctx: Context, config: Config) {
                 const maxMessageBytes = params.maxMessageBytes !== undefined
                   ? Math.floor(params.maxMessageBytes as number)
                   : existing?.maxMessageBytes
-                // `maxRetries: null` is the UI's explicit "clear it": drop the key
-                // rather than inheriting the stored value.
-                let reconnectOptions = (params.reconnectOptions !== undefined
+                // A `maxRetries: null` from the UI is dropped by
+                // `sanitizeReconnectOptions` when the store writes the config, so
+                // clearing needs no special case here: one owner, one rule.
+                const reconnectOptions = params.reconnectOptions !== undefined
                   ? params.reconnectOptions
-                  : existing?.reconnectOptions) as Record<string, unknown> | undefined
-                if (reconnectOptions && typeof reconnectOptions === 'object' && reconnectOptions.maxRetries === null) {
-                  const { maxRetries: _cleared, ...rest } = reconnectOptions
-                  reconnectOptions = Object.keys(rest).length > 0 ? rest : undefined
-                }
+                  : existing?.reconnectOptions
                 const shouldClearOAuth = originChanged || (Boolean(existing?.oauth) && nextOAuth === undefined)
 
                 const candidateConfig: RemoteServerConfig = {

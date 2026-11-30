@@ -371,7 +371,10 @@ describe('Server Management, Probe, SSRF & Hot-Reload', () => {
       const held = (pool2 as any).withOAuthLock('gone', () => new Promise<void>(resolve => { releaseLock = resolve }))
       let removed = false
       const removal = pool2.removeServer('gone').then(() => { removed = true })
-      await Promise.resolve()
+      // Drain the whole microtask chain: one `await` is shorter than
+      // withServerLock(...async fn) needs, so the assertion would pass even with
+      // the OAuth lock removed.
+      await new Promise(resolve => setTimeout(resolve, 0))
       expect(removed).toBe(false)
       releaseLock()
       await Promise.all([held, removal])

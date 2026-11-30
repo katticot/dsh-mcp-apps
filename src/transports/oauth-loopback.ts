@@ -17,6 +17,8 @@ export class OAuthLoopback {
   private server: Server | undefined
   private starting: Promise<string> | undefined
   private baseUrl: string | undefined
+  /** Bumped by `close()` so a bind that was already in flight cannot publish. */
+  private generation = 0
 
   constructor(
     private readonly handler: () => OAuthCallbackHandler | undefined,
@@ -34,11 +36,18 @@ export class OAuthLoopback {
   }
 
   private async start(): Promise<string> {
+    const generation = ++this.generation
     const ports = this.preferredPort === 0 ? [0] : [this.preferredPort, 0]
     let lastError: unknown
     for (const port of ports) {
       try {
         const server = await this.listen(port)
+        // `close()` may have landed while this bind was in flight; publishing the
+        // listener now would leave it bound with no way to reach it again.
+        if (generation !== this.generation) {
+          await new Promise<void>(resolve => server.close(() => resolve()))
+          throw new Error('OAuth callback listener was closed while starting')
+        }
         this.server = server
         const { port: bound } = server.address() as AddressInfo
         this.baseUrl = `http://127.0.0.1:${bound}`
@@ -88,11 +97,14 @@ export class OAuthLoopback {
   }
 
   async close(): Promise<void> {
+    // Invalidate any bind in flight first: `start()` checks the generation after
+    // its listen() resolves and closes itself instead of publishing.
+    this.generation++
     const starting = this.starting
-    this.starting = undefined
-    // `start()` publishes `baseUrl`/`server` only after its bind resolves, so
-    // await the in-flight bind first and clear/close whatever it produced.
+    // `starting` stays visible until it settles, so a concurrent `ensure()` joins
+    // this bind (and then sees it fail) rather than opening a second listener.
     if (starting) await starting.catch(() => void 0)
+    this.starting = undefined
     this.baseUrl = undefined
     const server = this.server
     this.server = undefined

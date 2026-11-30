@@ -940,11 +940,23 @@ export class ServerPool {
     if (resolveOAuthGrantType(serverConfig.oauth) === 'client_credentials') {
       throw new Error(`Server "${serverName}" uses the client_credentials grant, which has no browser authorization step`)
     }
+    // Nothing may start an authorization once teardown began: `stopAll()` would
+    // otherwise close the listener under it, or a late ensure() would bind one
+    // nobody owns.
+    if (this.lifecycleController.signal.aborted) {
+      throw new Error('This plugin is shutting down')
+    }
     // `externalUrl` (if set) wins; otherwise the host-owned loopback listener.
     if (!this.config.externalUrl) this.oauthLoopbackUrl = await this.oauthLoopback.ensure()
     const oauth = serverConfig.oauth
 
     return this.withOAuthLock(serverName, async () => {
+      // Re-checked inside the lock: a `servers/remove` that queued ahead of this
+      // one has already cleared the server's state, and finishing authorization
+      // for it would re-persist a client registration and pending verifier.
+      if (!this.config.servers[serverName]) {
+        throw new Error(`Server "${serverName}" was removed`)
+      }
       const provider = this.getOrCreateAuthorizationCodeProvider(serverName, oauth)
       const fetchFn = serverConfig.source === 'ui' ? createSsrfGuardedFetch(fetch) : undefined
 

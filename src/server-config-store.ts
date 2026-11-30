@@ -239,6 +239,7 @@ export class ServerConfigStore {
         if (FORBIDDEN_SERVER_NAMES.has(name) || !SERVER_NAME_REGEX.test(name)) continue
         const sanitized = sanitizeUiServerConfig(entry)
         if (sanitized) result[name] = sanitized
+        else console.warn(`mcp-apps: ignoring stored server "${name}" — it violates the UI-managed server rules (transport, URL or privileged setting)`)
       }
       return result
     } catch {

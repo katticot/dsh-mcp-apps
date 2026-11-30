@@ -23,16 +23,37 @@ describe('OAuthLoopback', () => {
     expect(seen[0]).toContain('code=c')
   })
 
-  it('close() waits for an in-flight bind and leaves no listener behind', async () => {
+  it('close() releases the port and leaves no stale base behind', async () => {
     const l = make(async () => ({ status: 200, html: '' }))
-    const pending = l.ensure()
+    const base = await l.ensure()
     await l.close()
-    const base = await pending
     await expect(fetch(`${base}${OAUTH_CALLBACK_PATH}?server=s&code=c&state=x`)).rejects.toThrow()
-    // A later ensure() starts a fresh listener rather than reusing a stale base.
+    // A later ensure() binds a fresh listener rather than reusing the dead base.
     const again = await l.ensure()
     expect(again).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
     expect((await fetch(`${again}${OAUTH_CALLBACK_PATH}?server=s&code=c&state=x`)).status).toBe(200)
+  })
+
+  it('refuses to publish a bind that close() invalidated mid-flight', async () => {
+    const l = make(async () => ({ status: 200, html: '' }))
+    const pending = l.ensure()
+    await l.close()
+    // The bind was closed while it was starting: it must not resolve with an
+    // address nobody can reach, and it must not leave the listener bound.
+    await expect(pending).rejects.toThrow(/closed while starting/)
+    expect((l as any).server).toBeUndefined()
+    expect((l as any).baseUrl).toBeUndefined()
+    expect(await l.ensure()).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+  })
+
+  it('frees its port so a second listener can take it after close()', async () => {
+    const first = make(async () => ({ status: 200, html: '' }), 0)
+    const base = await first.ensure()
+    const port = Number(new URL(base).port)
+    await first.close()
+    const second = new OAuthLoopback(() => async () => ({ status: 200, html: '' }), port)
+    open.push(second)
+    await expect(second.ensure()).resolves.toBe(base)
   })
 
   it('returns the same address on repeated ensure()', async () => {
