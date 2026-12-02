@@ -278,6 +278,9 @@ describe('cloudflare demo worker', () => {
     const headers = { authorization: basic(), 'content-type': 'application/x-www-form-urlencoded' }
 
     expect((await call(env, '/token', { method: 'POST', headers, body: big })).status).toBe(413)
+    // A declared length over the cap is refused before the body is read.
+    const declared = await call(env, '/token', { method: 'POST', headers: { ...headers, 'content-length': String(2 * 1024 * 1024) }, body: 'grant_type=client_credentials' })
+    expect(declared.status).toBe(413)
 
     const chunked = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -512,11 +515,13 @@ describe('cloudflare demo worker', () => {
       await storage.put('progress:t1', { steps: 3, stepMs: 1000, doneText: 'x', step: 1, nextAt: Date.now() })
       await storage.put('task:t1', { task: { taskId: 't1', status: 'working', ttl: null, createdAt: new Date().toISOString(), lastUpdatedAt: new Date().toISOString() } })
 
-      vi.setSystemTime(Date.now() + 31 * 60_000)
+      const now = Date.now() + 31 * 60_000
+      vi.setSystemTime(now)
       await env.SESSION.instance(sessionId).alarm!()
       await flush()
       expect(storage.data.has('initBody')).toBe(true)
-      expect(storage.alarm).not.toBeNull()
+      // Re-armed for the task's next step, not the idle deadline (already past).
+      expect(storage.alarm).toBe(now + 1000)
     })
   })
 })
@@ -624,6 +629,10 @@ describe('hosted demo limits and flows', () => {
     expect(env.SESSION.instances()).toEqual([])
     expect(keys).toContain('token:203.0.113.9')
     expect(keys.some(key => key.startsWith('session:'))).toBe(true)
+    const complete = await call(env, '/connect/complete', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: crypto.randomUUID() }) })
+    expect(complete.status).toBe(429)
+    expect(env.SESSION.instances()).toEqual([])
+    expect(keys.some(key => key.startsWith('connect:'))).toBe(true)
   })
 
   it('frees a running slot as soon as a task is cancelled', async () => {
@@ -832,6 +841,71 @@ describe('hosted demo limits and flows', () => {
     expect(response.status).toBe(400)
     expect(((await response.json()) as Json).id).toBeNull()
   })
+  it('keeps the cap when calls arrive while earlier ones are still inside startTask', async () => {
+    const longCall = (id: number) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'demo_long_task', arguments: { stepMs: 60_000 }, task: { ttl: 600_000 } } })
+    for (let trial = 0; trial < 4; trial += 1) {
+      const env = makeEnv()
+      const token = await issueToken(env)
+      const sessionId = await openSession(env, token)
+      const storage = env.SESSION.storage(sessionId) as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>
+      // Storage ops stay in order but each yields a macrotask, so a new request can start between any two of them.
+      let queue: Promise<unknown> = Promise.resolve()
+      for (const method of ['list', 'get', 'put', 'delete']) {
+        const original = storage[method].bind(storage)
+        storage[method] = (...args: unknown[]) => {
+          const run = queue.then(() => new Promise(resolve => setTimeout(resolve, 0))).then(() => original(...args))
+          queue = run.catch(() => undefined)
+          return run
+        }
+      }
+      const pending: Promise<Json>[] = []
+      for (let i = 0; i < 10; i += 1) {
+        pending.push(mcp(env, token, sessionId, longCall(100 + i)).then(rpcResult))
+        await new Promise(resolve => setTimeout(resolve, i % 3))
+      }
+      const results = await Promise.all(pending)
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(results.filter(r => r.result?.task).length).toBe(5)
+      expect([...env.SESSION.storage(sessionId).data.keys()].filter(k => k.startsWith('progress:'))).toHaveLength(5)
+    }
+  }, 20_000)
+
+  it('frees the slot at once when the transport refuses the request, and takes none for a notification', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await openSession(env, token)
+    const taskCall = (id?: number) => JSON.stringify({ jsonrpc: '2.0', ...(id === undefined ? {} : { id }), method: 'tools/call', params: { name: 'demo_optional_task', arguments: {} } })
+    const headers = (extra: Record<string, string>) => ({
+      authorization: `Bearer ${token}`,
+      accept: 'application/json, text/event-stream',
+      'content-type': 'application/json',
+      'mcp-protocol-version': LATEST_PROTOCOL_VERSION,
+      'mcp-session-id': sessionId,
+      ...extra,
+    })
+    for (let i = 0; i < 5; i += 1) {
+      expect((await call(env, '/mcp', { method: 'POST', headers: headers({ 'content-type': 'text/plain' }), body: taskCall(10 + i) })).status).toBe(415)
+      expect((await call(env, '/mcp', { method: 'POST', headers: headers({ 'mcp-protocol-version': '1999-01-01' }), body: taskCall(20 + i) })).status).toBe(400)
+      expect((await call(env, '/mcp', { method: 'POST', headers: headers({}), body: taskCall() })).status).toBe(202)
+    }
+    const created = await callTool(env, token, sessionId, 'demo_long_task', 30, { arguments: { stepMs: 60_000 }, task: { ttl: 600_000 } })
+    expect(created.result.task.taskId).toBeTruthy()
+  })
+
+  it('gives a long task a ttl that outlasts its run', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await openSession(env, token)
+    const created = await callTool(env, token, sessionId, 'demo_long_task', 3, { arguments: { steps: 20, stepMs: 60_000 }, task: { ttl: 3_600_000 } })
+    const taskId = created.result.task.taskId
+    for (let i = 0; i < 20; i += 1) {
+      vi.setSystemTime(Date.now() + 60_000)
+      await env.SESSION.instance(sessionId).alarm!()
+    }
+    const got = await rpcResult(await mcp(env, await issueToken(env), sessionId, { jsonrpc: '2.0', id: 4, method: 'tasks/get', params: { taskId } }))
+    expect(got.result.status).toBe('completed')
+  })
 })
 
 describe('idle expiry and session lifetime', () => {
@@ -868,6 +942,17 @@ describe('idle expiry and session lifetime', () => {
     await flush()
     expect(storage.data.size).toBe(0)
     expect((await listTools(env, await issueToken(env), sessionId)).status).toBe(404)
+  })
+
+  it('refuses a request past the lifetime even before the alarm fires', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await openSession(env, token)
+    const storage = env.SESSION.storage(sessionId)
+    vi.setSystemTime((storage.data.get('openedAt') as number) + 2 * 60 * 60_000 + 5000)
+    expect((await listTools(env, await issueToken(env), sessionId)).status).toBe(404)
+    expect(storage.data.size).toBe(0)
   })
 })
 
@@ -907,12 +992,14 @@ describe('notified on /connect/complete', () => {
 })
 
 describe('rate-limit keys', () => {
-  it('keys IPv4 by address and IPv6 by its /64', () => {
+  it('keys IPv4 by address and IPv6 by its /56', () => {
     expect(clientKey('203.0.113.9')).toBe('203.0.113.9')
-    expect(clientKey('2001:db8:1:2:aaaa::1')).toBe('2001:db8:1:2::/64')
-    expect(clientKey('2001:0DB8:0001:0002:ffff:0:0:2')).toBe('2001:db8:1:2::/64')
-    expect(clientKey('2001:db8::1')).toBe('2001:db8:0:0::/64')
-    expect(clientKey('::1')).toBe('0:0:0:0::/64')
+    expect(clientKey('2001:db8:1:2:aaaa::1')).toBe('2001:db8:1:0::/56')
+    expect(clientKey('2001:0DB8:0001:02ff:ffff:0:0:2')).toBe('2001:db8:1:200::/56')
+    expect(clientKey('2001:db8:1:2ab::1')).toBe(clientKey('2001:db8:1:2cd::9'))
+    expect(clientKey('2001:db8:1:3ab::1')).not.toBe(clientKey('2001:db8:1:2ab::1'))
+    expect(clientKey('2001:db8::1')).toBe('2001:db8:0:0::/56')
+    expect(clientKey('::1')).toBe('0:0:0:0::/56')
     expect(clientKey('::ffff:198.51.100.7')).toBe('198.51.100.7')
   })
 })

@@ -118,8 +118,9 @@ async function hasClientCredentials(request, env) {
 }
 
 /**
- * Optional per-IP limit (the `RATE_LIMITER` binding in wrangler.jsonc) on the two
- * calls that cost the operator something: minting a token and opening a session.
+ * Optional per-IP limit (the `RATE_LIMITER` binding in wrangler.jsonc) on the
+ * calls that cost the operator something: minting a token, opening a session, and
+ * `/connect/complete` (unauthenticated, and it addresses a session Durable Object).
  */
 async function rateLimited(request, env, action) {
   if (!env.RATE_LIMITER) return false
@@ -128,7 +129,7 @@ async function rateLimited(request, env, action) {
   return !success
 }
 
-/** IPv4 as is; IPv6 by its /64 prefix, since one client usually holds a whole /64. */
+/** IPv4 as is; IPv6 by its /56 prefix, the block an ISP usually delegates to one customer. */
 export function clientKey(ip) {
   if (!ip.includes(':')) return ip
   // IPv4-mapped IPv6 (::ffff:1.2.3.4) is an IPv4 client.
@@ -138,7 +139,9 @@ export function clientKey(ip) {
   const left = head ? head.split(':') : []
   const right = tail ? tail.split(':') : []
   const groups = [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right]
-  return `${groups.slice(0, 4).map(group => group.toLowerCase().replace(/^0+(?=.)/, '')).join(':')}::/64`
+  const prefix = groups.slice(0, 4).map(group => parseInt(group, 16) || 0)
+  prefix[3] &= 0xff00
+  return `${prefix.map(group => group.toString(16)).join(':')}::/56`
 }
 
 const tooManyRequests = () => sendJson(429, { error: 'rate_limited' }, { 'retry-after': '60' })
@@ -240,6 +243,8 @@ async function route(request, env) {
       sessionId = params.get('sessionId') ?? params.get('session') ?? ''
     }
     if (!SESSION_ID.test(sessionId)) return sendJson(404, { ok: false, error: 'unknown or expired session' })
+    // Unauthenticated, and each id addresses a Durable Object: limited like the other calls that cost one.
+    if (await rateLimited(request, env, 'connect')) return tooManyRequests()
     const session = env.SESSION.get(env.SESSION.idFromName(sessionId))
     const authorized = await session.fetch('https://session/__authorize', {
       method: 'POST',
@@ -276,7 +281,7 @@ async function route(request, env) {
       }
       // The server assigns session ids; a client-chosen id on initialize is refused.
       if (isInitialize) return sendJsonRpcError(400, id, -32600, 'Invalid Request: initialize must not carry mcp-session-id')
-      // Every id this server hands out is a UUID; anything else is unknown without addressing a Durable Object.
+      // Every id this server hands out is a UUID; anything else is unknown without addressing a session Durable Object.
       if (!SESSION_ID.test(sessionId)) return sendJsonRpcError(404, id, -32001, 'Session not found')
       const session = env.SESSION.get(env.SESSION.idFromName(sessionId))
       return session.fetch(new Request(request.url, {

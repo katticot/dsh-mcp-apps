@@ -41,7 +41,9 @@ each one needs a single, durable owner:
   `initialize` for an existing session, including two sent at once, is refused with `400`.
   Session ids are always server-assigned UUIDs: an `initialize` that carries
   `mcp-session-id` is refused (`400`), and a non-UUID id is answered `404` without
-  addressing a Durable Object.
+  addressing a session Durable Object (the token's revocation check still runs first).
+  A request that arrives after the two-hour lifetime is answered `404` even if the
+  alarm that deletes the session has not fired yet.
 - **Expiry.** A session with no request for 30 minutes (and no running task) is
   deleted, storage and alarm included (activity is recorded at most once a minute, so up to a minute early); `DELETE /mcp` does the same immediately.
   An open `GET` stream does not count as activity. Every session is also deleted two
@@ -62,17 +64,20 @@ each one needs a single, durable owner:
 - **Limits.** Request bodies are capped at 1 MiB (`413`), also for chunked uploads,
   and an `initialize` at 8 KiB (`413`); only its `protocolVersion`, `capabilities` and
   `clientInfo` name/version are stored for the replay. With the `RATE_LIMITER`
-  binding (in `wrangler.jsonc`: 30 per minute for each of the two, per IPv4 address or
-  IPv6 /64), `/token` and opening a session answer `429` past the limit. Cloudflare counts this limit per
-  location and eventually consistently, so it is approximate. Other calls are not
-  rate-limited.
+  binding (in `wrangler.jsonc`: 30 per minute for each, per IPv4 address or IPv6 /56),
+  `/token`, opening a session and `/connect/complete` answer `429` past the limit.
+  Cloudflare counts this limit per location and eventually consistently, so it is
+  approximate. Other calls are not rate-limited.
   A session runs at most 5 tasks at once and holds at most 50 (a further task call
   gets a JSON-RPC `-32000` error; a batch containing one is refused whole, with an
   error for every request in it), and a task step is at least 250 ms. Tasks past their
   `ttl` do not count. A slot is reserved when a call that will create a task (a
   task-augmented call, or any `demo_optional_task` call) is admitted, so concurrent
-  calls cannot overrun the cap; a call that never starts its task frees the slot after
-  30 s. Requests the transport refuses (e.g. a wrong `Accept`) get its own error first. Each task advances only when its
+  calls cannot overrun the cap; the slot passes to the task once its progress is
+  recorded. A notification (no `id`) takes no slot. A request the transport refuses
+  gets its own error: a wrong `Accept` before the cap check, and a wrong content type,
+  protocol version or malformed call frees its slot at once. A call that is admitted
+  but never starts its task frees the slot after 30 s. A task's `ttl` outlasts its run. Each task advances only when its
   own step is due, and a cancelled or finished task frees its slot at once.
   `notified` in the `/connect/complete` reply is `true` only when the client holds an
   open `GET` stream and the notification was sent on it; otherwise (no stream, an
@@ -131,7 +136,9 @@ Then point DSH at `https://<worker-host>/mcp`:
   and its `/connect` links carry.
 - No `wrangler.jsonc` route/custom domain; the workers.dev URL is enough for a demo.
 - Upgrading from an earlier deploy: a `SessionDO` without `initBody` clears itself on
-  its next alarm. The old token store (`AuthDO` named `demo-auth`, `tok:*` rows) is
+  its next alarm, but older versions armed an alarm only while a task ran, so most old
+  sessions have none: their few rows (`origin`, `oobAuthorized`, `task:*`) stay as
+  accepted residue, and a request to one gets `404` and writes nothing. The old token store (`AuthDO` named `demo-auth`, `tok:*` rows) is
   no longer addressed; its few rows are harmless and stay until the object is
   deleted.
 - A visitor can hold up to 30 new sessions a minute per address for up to two hours

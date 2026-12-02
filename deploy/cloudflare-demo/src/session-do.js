@@ -165,15 +165,26 @@ export class SessionDO extends DurableObject {
     }
     // Same answer as the local server: an unknown (or deleted) session is 404, which tells the client to start a new one.
     if (!isInitialize && initBody === undefined) return jsonRpcError(404, id, -32001, 'Session not found')
+    // The lifetime holds even when a request arrives before the alarm that enforces it has fired.
+    if (!isInitialize) {
+      const openedAt = await this.ctx.storage.get('openedAt')
+      if (typeof openedAt === 'number' && openedAt + MAX_LIFETIME_MS <= Date.now()) {
+        await this.expire()
+        return jsonRpcError(404, id, -32001, 'Session not found')
+      }
+    }
 
     // Checked here rather than in createTask: the SDK turns an error thrown there into an opaque -32602.
     const messages = Array.isArray(parsed) ? parsed : [parsed]
     // Only calls that will create a task take a slot: a task-augmented call, or demo_optional_task
-    // (a plain call to it is polled as a task). The transport's own header checks (Accept) come first.
+    // (a plain call to it is polled as a task). A notification (no id) creates nothing. The transport's
+    // own Accept check comes first; a request it refuses for another reason frees its slots below.
     const taskCalls = messages.filter(message =>
       message?.method === 'tools/call' &&
+      'id' in message &&
       TASK_TOOLS.has(message.params?.name) &&
       (message.params.task !== undefined || message.params.name === 'demo_optional_task'))
+    let reserved = 0
     if (taskCalls.length > 0 && acceptsStreamableHttp(request)) {
       const full = await this.reserveTaskSlots(taskCalls.length)
       if (full) {
@@ -182,6 +193,7 @@ export class SessionDO extends DurableObject {
         if (!Array.isArray(parsed)) return Response.json(refuse(parsed))
         return Response.json(parsed.filter(message => message && 'id' in message).map(refuse))
       }
+      reserved = taskCalls.length
     }
 
     if (isInitialize) this.initializing = true
@@ -190,6 +202,8 @@ export class SessionDO extends DurableObject {
     try {
       transport = await this.ensure(request.headers.get('x-demo-session-id'), request.headers.get('x-demo-origin'), initBody)
       response = await transport.handleRequest(request)
+      // Refused by the transport (content type, protocol version, schema): no handler runs, so no task starts.
+      if (!response.ok) this.releaseTaskSlots(reserved)
       if (isInitialize && response.ok) {
         // Only what the replay needs is kept, so an oversized clientInfo is not stored for 30 minutes.
         await this.ctx.storage.put({
@@ -199,6 +213,7 @@ export class SessionDO extends DurableObject {
         })
       }
     } catch (error) {
+      this.releaseTaskSlots(reserved)
       console.warn(`session request failed: ${errorMessage(error)}`)
       return jsonRpcError(500, id, -32603, 'Internal error')
     } finally {
@@ -399,7 +414,8 @@ export class SessionDO extends DurableObject {
         await this.assertTaskCapacity()
         const steps = Math.min(50, Math.max(1, Math.trunc(args.steps ?? 5)))
         const stepMs = Math.min(60_000, Math.max(MIN_STEP_MS, Math.trunc(args.stepMs ?? 2500)))
-        const task = await extra.taskStore.createTask({ ttl: 10 * 60_000 })
+        // The ttl outlasts the run, so a long task can still be read when it finishes.
+        const task = await extra.taskStore.createTask({ ttl: Math.max(10 * 60_000, steps * stepMs + 10 * 60_000) })
         await this.startTask(task.taskId, {
           steps,
           stepMs,
@@ -451,6 +467,11 @@ export class SessionDO extends DurableObject {
     return undefined
   }
 
+  /** Frees slots reserved by a request whose calls will never start a task. */
+  releaseTaskSlots(count) {
+    if (count > 0) this.reservations.splice(-count, count)
+  }
+
   /** Live reservations (expired ones are dropped). */
   pendingTasks() {
     const now = Date.now()
@@ -466,9 +487,10 @@ export class SessionDO extends DurableObject {
 
   /** Records the plan for a task and arms the alarm that drives it. */
   async startTask(taskId, { steps, stepMs, doneText }) {
-    this.reservations.shift()
     await this.taskStore.updateTaskStatus(taskId, 'working', `Step 1/${steps}...`)
     await this.ctx.storage.put(`progress:${taskId}`, { steps, stepMs, doneText, step: 1, nextAt: Date.now() + stepMs })
+    // Released only once the progress row exists, so the slot is never uncounted in between.
+    this.reservations.shift()
     await this.armAlarm()
   }
 
