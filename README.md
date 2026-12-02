@@ -31,16 +31,18 @@ English | [简体中文](README.zh-CN.md)
 
 ## Comparison
 
-| Capability | `dsh-mcp-apps` (this plugin) | `@deepseek-ai/dsh-mcp-client` | `@sugarforever/dsh-mcp-apps` | `@openma/dsh-mcp-apps` |
-| :--- | :---: | :---: | :---: | :---: |
-| Interactive MCP Apps (`ui://` SEP-1865) | Yes | No | Yes | Yes |
-| Built-in MCP Servers UI (hot-reload) | Yes | No | No | No |
-| Native OAuth (PKCE + DCR + M2M) | Yes | No | No | No |
-| MCP Elicitation (`form` + `url` + `-32042`) | Yes | No | No | No |
-| MCP Tasks (`enableTasks` + cancel) | Yes | No | No | No |
-| Per-server app action gating | Yes | N/A | No | No |
-| Headless / `tui` profile safe | Yes | Yes | No | No |
-| Targets DSH `^0.2.1-rc.5` | Yes | Yes | Older | Older |
+| Capability | `dsh-mcp-apps` (this plugin) | `@deepseek-ai/dsh-mcp-client` |
+| :--- | :---: | :---: |
+| Interactive MCP Apps (`ui://` SEP-1865) | Yes | No |
+| Built-in MCP Servers UI (hot-reload) | Yes | No |
+| Native OAuth (PKCE + DCR + M2M) | Yes | No |
+| MCP Elicitation (`form` + `url` + `-32042`) | Yes | No |
+| MCP Tasks (`enableTasks` + cancel) | Yes | No |
+| Per-server app action gating | Yes | N/A |
+| Headless / `tui` profile safe | Yes | Yes |
+| Targets DSH `^0.2.1-rc.5` | Yes | Yes |
+
+Compared against `@deepseek-ai/dsh-mcp-client` `0.2.1-rc.5` (npm `next` tag; `latest` is `0.0.1-rc.1`), checked 2026-12-02.
 
 ## Requirements
 
