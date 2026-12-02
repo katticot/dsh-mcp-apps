@@ -5,7 +5,8 @@
  * form/URL/-32042 elicitation, and task-augmented tools — but the state that the
  * Node script kept in module scope now lives in Durable Objects:
  *
- *   AUTH     one instance (`demo-auth`): the access-token map
+ *   AUTH     one instance per revoked token (`revoked:<jti>`); tokens themselves are
+ *            stateless HMAC-signed values (token.js)
  *   SESSION  one instance per `mcp-session-id`: McpServer + transport, the
  *            out-of-band authorization flag, and storage-backed task progress
  *
@@ -19,12 +20,14 @@
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js'
 import { AuthDO } from './auth-do.js'
 import { SessionDO } from './session-do.js'
+import { TOKEN_TTL_SECONDS, issueToken, revocationFor, verifyToken } from './token.js'
 
 export { AuthDO, SessionDO }
 
 const DEFAULT_CLIENT_ID = 'demo-client'
 const DEFAULT_CLIENT_SECRET = 'demo-secret'
 const MAX_BODY_BYTES = 1024 * 1024
+const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 const sendJson = (status, body, headers = {}) =>
   new Response(JSON.stringify(body), {
@@ -131,7 +134,6 @@ async function route(request, env) {
   const url = new URL(request.url)
   const origin = url.origin
   const path = url.pathname
-  const auth = env.AUTH.get(env.AUTH.idFromName('demo-auth'))
 
   if (path === '/.well-known/oauth-protected-resource' || path === '/.well-known/oauth-protected-resource/mcp') {
     if (request.method !== 'GET') return methodNotAllowed('GET')
@@ -157,8 +159,7 @@ async function route(request, env) {
     if (params.get('grant_type') !== 'client_credentials') {
       return sendJson(400, { error: 'unsupported_grant_type' })
     }
-    const issued = await auth.fetch('https://auth/__issue', { method: 'POST' })
-    return sendJson(issued.status, await issued.json())
+    return sendJson(200, { access_token: await issueToken(env), token_type: 'Bearer', expires_in: TOKEN_TTL_SECONDS })
   }
 
   // No admin revoke route here: the client credentials are public, so anyone
@@ -186,6 +187,9 @@ async function route(request, env) {
       } catch {
         return sendJson(400, { ok: false, error: 'invalid_json' })
       }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return sendJson(400, { ok: false, error: 'invalid_json' })
+      }
       elicitationId = String(parsed.elicitationId ?? parsed.id ?? '')
       sessionId = String(parsed.sessionId ?? parsed.session ?? '')
     } else {
@@ -193,7 +197,7 @@ async function route(request, env) {
       elicitationId = params.get('elicitationId') ?? params.get('id') ?? ''
       sessionId = params.get('sessionId') ?? params.get('session') ?? ''
     }
-    if (!sessionId) return sendJson(404, { ok: false, error: 'unknown or expired session' })
+    if (!SESSION_ID.test(sessionId)) return sendJson(404, { ok: false, error: 'unknown or expired session' })
     const session = env.SESSION.get(env.SESSION.idFromName(sessionId))
     const authorized = await session.fetch('https://session/__authorize', {
       method: 'POST',
@@ -207,12 +211,10 @@ async function route(request, env) {
   if (path === '/mcp') {
     const token = parseBearer(request.headers.get('authorization'))
     if (!token) return unauthorized(origin)
-    const valid = await (await auth.fetch('https://auth/__validate', {
-      method: 'POST',
-      body: JSON.stringify({ token }),
-      headers: { 'content-type': 'application/json' },
-    })).json()
-    if (!valid.ok) return unauthorized(origin)
+    const claims = await verifyToken(env, token)
+    if (!claims) return unauthorized(origin)
+    const { revoked } = await (await revocationFor(env, claims.jti).fetch('https://auth/__check')).json()
+    if (revoked) return unauthorized(origin)
 
     if (request.method !== 'POST' && request.method !== 'GET' && request.method !== 'DELETE') {
       return methodNotAllowed('POST, GET, DELETE')
@@ -220,11 +222,25 @@ async function route(request, env) {
 
     const sessionId = request.headers.get('mcp-session-id')
     if (sessionId) {
+      const body = request.method === 'GET' ? undefined : await readCapped(request)
+      let id = null
+      let isInitialize = false
+      try {
+        const parsed = body ? JSON.parse(body) : undefined
+        isInitialize = isInitializeRequest(parsed)
+        if (typeof parsed?.id === 'string' || typeof parsed?.id === 'number') id = parsed.id
+      } catch {
+        // Not JSON: the session's transport answers with its own parse error.
+      }
+      // The server assigns session ids; a client-chosen id on initialize is refused.
+      if (isInitialize) return sendJsonRpcError(400, id, -32600, 'Invalid Request: initialize must not carry mcp-session-id')
+      // Every id this server hands out is a UUID; anything else is unknown without addressing a Durable Object.
+      if (!SESSION_ID.test(sessionId)) return sendJsonRpcError(404, id, -32001, 'Session not found')
       const session = env.SESSION.get(env.SESSION.idFromName(sessionId))
       return session.fetch(new Request(request.url, {
         method: request.method,
         headers: forwardedHeaders(request, { 'x-demo-session-id': sessionId, 'x-demo-origin': origin }),
-        body: request.method === 'GET' ? undefined : await readCapped(request),
+        body,
       }))
     }
 

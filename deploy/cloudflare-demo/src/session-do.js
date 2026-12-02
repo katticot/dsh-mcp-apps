@@ -6,6 +6,7 @@ import { InMemoryTaskMessageQueue } from '@modelcontextprotocol/sdk/experimental
 import { CfWorkerJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/cfworker-provider.js'
 import { z } from 'zod'
 import { StorageTaskStore, isTerminal } from './task-store.js'
+import { revocationFor, verifyToken } from './token.js'
 
 /** Every flat field type a form elicitation schema can express. */
 const DEMO_FORM_SCHEMA = {
@@ -52,6 +53,14 @@ const DEMO_FORM_SCHEMA = {
 const IDLE_MS = 30 * 60_000
 /** `lastSeen` is rewritten at most this often; the idle alarm re-checks, so it may fire up to this early. */
 const TOUCH_EVERY_MS = 60_000
+/** Running tasks one session may hold; bounds the alarm's per-firing work. */
+const MAX_RUNNING_TASKS = 5
+/** Task rows (any status) one session may hold until their ttl removes them. */
+const MAX_STORED_TASKS = 50
+/** Tools that create a task, so their calls are checked against the caps before they run. */
+const TASK_TOOLS = new Set(['demo_long_task', 'demo_optional_task'])
+/** Shortest task step, so a task cannot make the alarm fire every few milliseconds. */
+const MIN_STEP_MS = 250
 
 const jsonRpcError = (status, id, code, message) =>
   Response.json({ jsonrpc: '2.0', error: { code, message }, id: id ?? null }, { status })
@@ -97,10 +106,11 @@ export class SessionDO extends DurableObject {
     let raw = ''
     let isInitialize = false
     let id = null
+    let parsed
     if (request.method === 'POST') {
       raw = await request.clone().text()
       try {
-        const parsed = JSON.parse(raw)
+        parsed = JSON.parse(raw)
         isInitialize = isInitializeRequest(parsed)
         if (parsed && !Array.isArray(parsed) && (typeof parsed.id === 'string' || typeof parsed.id === 'number')) id = parsed.id
       } catch {
@@ -114,6 +124,12 @@ export class SessionDO extends DurableObject {
     }
     // Same answer as the local server: an unknown (or deleted) session is 404, which tells the client to start a new one.
     if (!isInitialize && initBody === undefined) return jsonRpcError(404, id, -32001, 'Session not found')
+
+    // Checked here rather than in createTask: the SDK turns an error thrown there into an opaque -32602.
+    if (parsed?.method === 'tools/call' && TASK_TOOLS.has(parsed.params?.name)) {
+      const full = await this.taskCapacityError()
+      if (full) return Response.json({ jsonrpc: '2.0', id, error: { code: -32000, message: full } })
+    }
 
     if (isInitialize) this.initializing = true
     let transport
@@ -187,7 +203,10 @@ export class SessionDO extends DurableObject {
       sessionIdGenerator: () => sessionId,
       enableJsonResponse: false,
     })
-    transport.onclose = () => this.teardown()
+    transport.onclose = () => {
+      // expire() tears down before closing; only a client-side close (DELETE) still needs it.
+      if (this.transport === transport) void this.teardown()
+    }
     this.transport = transport
     await this.server.connect(transport)
 
@@ -207,8 +226,17 @@ export class SessionDO extends DurableObject {
   /** Session over (DELETE, idle expiry): drop memory, storage and the alarm. */
   teardown() {
     this.transport = this.server = this.ready = null
-    this.ctx.storage.deleteAlarm().catch(error => console.warn(`deleteAlarm failed: ${errorMessage(error)}`))
-    this.ctx.storage.deleteAll().catch(error => console.warn(`deleteAll failed: ${errorMessage(error)}`))
+    return Promise.all([
+      this.ctx.storage.deleteAlarm().catch(error => console.warn(`deleteAlarm failed: ${errorMessage(error)}`)),
+      this.ctx.storage.deleteAll().catch(error => console.warn(`deleteAll failed: ${errorMessage(error)}`)),
+    ])
+  }
+
+  /** Idle expiry: close the live transport too, so an open SSE stream does not outlive its session. */
+  async expire() {
+    const transport = this.transport
+    await this.teardown()
+    if (transport) await transport.close().catch(error => console.warn(`transport close failed: ${errorMessage(error)}`))
   }
 
   /** Records activity for the idle deadline; throttled so it is not a write per request. */
@@ -287,11 +315,11 @@ export class SessionDO extends DurableObject {
       inputSchema: {},
     }, async (_args, extra) => {
       const token = /^Bearer\s+(.+)$/i.exec(String(extra.requestInfo?.headers?.authorization ?? '').trim())?.[1]
-      if (!token) return { ...text('no bearer token on this request; nothing revoked'), isError: true }
-      const auth = this.env.AUTH.get(this.env.AUTH.idFromName('demo-auth'))
-      const { revoked } = await (await auth.fetch('https://auth/__revoke', {
+      const claims = token ? await verifyToken(this.env, token) : undefined
+      if (!claims) return { ...text('no valid bearer token on this request; nothing revoked'), isError: true }
+      const { revoked } = await (await revocationFor(this.env, claims.jti).fetch('https://auth/__revoke', {
         method: 'POST',
-        body: JSON.stringify({ token }),
+        body: JSON.stringify({ exp: claims.exp }),
         headers: { 'content-type': 'application/json' },
       })).json()
       return text(`revoked ${revoked} token(s); the next request will receive 401`)
@@ -303,8 +331,9 @@ export class SessionDO extends DurableObject {
       execution: { taskSupport: 'required' },
     }, {
       createTask: async (args, extra) => {
+        await this.assertTaskCapacity()
         const steps = Math.min(50, Math.max(1, Math.trunc(args.steps ?? 5)))
-        const stepMs = Math.min(60_000, Math.max(10, Math.trunc(args.stepMs ?? 2500)))
+        const stepMs = Math.min(60_000, Math.max(MIN_STEP_MS, Math.trunc(args.stepMs ?? 2500)))
         const task = await extra.taskStore.createTask({ ttl: 10 * 60_000 })
         await this.startTask(task.taskId, {
           steps,
@@ -323,6 +352,7 @@ export class SessionDO extends DurableObject {
       execution: { taskSupport: 'optional' },
     }, {
       createTask: async (_args, extra) => {
+        await this.assertTaskCapacity()
         const task = await extra.taskStore.createTask({ ttl: 60_000 })
         await this.startTask(task.taskId, { steps: 1, stepMs: 1500, doneText: 'Optional task finished' })
         return { task }
@@ -330,6 +360,25 @@ export class SessionDO extends DurableObject {
       getTask: async (_args, extra) => extra.taskStore.getTask(extra.taskId),
       getTaskResult: async (_args, extra) => extra.taskStore.getTaskResult(extra.taskId),
     })
+  }
+
+  /** Why this session cannot take another task, or undefined when it can. */
+  async taskCapacityError() {
+    const running = await this.ctx.storage.list({ prefix: 'progress:', limit: MAX_RUNNING_TASKS })
+    if (running.size >= MAX_RUNNING_TASKS) {
+      return `this session already runs ${MAX_RUNNING_TASKS} tasks; wait for one to finish or cancel one`
+    }
+    const stored = await this.ctx.storage.list({ prefix: 'task:', limit: MAX_STORED_TASKS })
+    if (stored.size >= MAX_STORED_TASKS) {
+      return `this session already holds ${MAX_STORED_TASKS} tasks; they are removed when their ttl ends`
+    }
+    return undefined
+  }
+
+  /** Backstop for the check in fetch(), e.g. for a call that raced it. */
+  async assertTaskCapacity() {
+    const full = await this.taskCapacityError()
+    if (full) throw new Error(full)
   }
 
   /** Records the plan for a task and arms the alarm that drives it. */
@@ -353,7 +402,13 @@ export class SessionDO extends DurableObject {
     await this.taskStore.sweepExpired()
     const progress = await this.ctx.storage.list({ prefix: 'progress:' })
     let nextAt = Infinity
+    const now = Date.now()
     for (const [key, plan] of progress) {
+      // The alarm is shared (other tasks, the idle deadline); only advance a task whose step is due.
+      if (plan.nextAt > now) {
+        nextAt = Math.min(nextAt, plan.nextAt)
+        continue
+      }
       const taskId = key.slice('progress:'.length)
       const task = await this.taskStore.getTask(taskId)
       if (!task || isTerminal(task.status)) {
@@ -376,7 +431,7 @@ export class SessionDO extends DurableObject {
     if (nextAt !== Infinity) return this.ctx.storage.setAlarm(nextAt)
     const lastSeen = await this.ctx.storage.get('lastSeen')
     if (typeof lastSeen !== 'number') return
-    if (lastSeen + IDLE_MS <= Date.now()) this.teardown()
+    if (lastSeen + IDLE_MS <= Date.now()) await this.expire()
     else await this.ctx.storage.setAlarm(lastSeen + IDLE_MS)
   }
 }

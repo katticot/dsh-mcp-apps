@@ -42,7 +42,7 @@ English | [简体中文](README.zh-CN.md)
 | Headless / `tui` profile safe | Yes | Yes |
 | Targets DSH `^0.2.1-rc.5` | Yes | Yes |
 
-Compared against `@deepseek-ai/dsh-mcp-client` `0.2.1-rc.5` (npm `next` tag; `latest` is `0.0.1-rc.1`), checked 2026-12-02.
+Compared against `@deepseek-ai/dsh-mcp-client` `0.2.1-rc.5`, the version matching this plugin's DSH peer range; `0.2.2-rc.5` (npm `next`) has the same gaps. Checked 2026-12-02.
 
 ## Requirements
 
@@ -124,7 +124,7 @@ A hosted demo exercises all three 0.3.0 features without you writing a server: O
 | `demo_optional_task` | `taskSupport: optional` routing — a task when the host augments the call |
 | `expire_token` | Revokes the token (every token on the local server; only the caller's on the hosted one); the next call gets `401` and DSH re-fetches one |
 
-It is a **public demo**: the authorization server is a mock (fixed client id/secret, opaque 300 s tokens, unauthenticated `/connect`), so do not put anything private behind it. The hosted server has no `POST /admin/revoke-tokens` (the local one does); use `expire_token` to see a revoked token. Run your own instead: `node scripts/demo-all-in-one-server.mjs` serves the same server on `127.0.0.1:4321`, or deploy [deploy/cloudflare-demo](deploy/cloudflare-demo) to your own Cloudflare account (`npx wrangler dev` locally, `npx wrangler deploy` to host).
+It is a **public demo**: the authorization server is a mock (fixed client id/secret, 300 s tokens, unauthenticated `/connect`), so do not put anything private behind it. The hosted server has no `POST /admin/revoke-tokens` (the local one does); use `expire_token` to see a revoked token. Run your own instead: `node scripts/demo-all-in-one-server.mjs` serves the same server on `127.0.0.1:4321`, or deploy [deploy/cloudflare-demo](deploy/cloudflare-demo) to your own Cloudflare account (`npx wrangler dev` locally, `npx wrangler deploy` to host).
 
 ---
 

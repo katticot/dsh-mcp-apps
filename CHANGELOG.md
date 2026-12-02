@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- **The hosted demo's access tokens are stateless.** `/token` issues HMAC-signed tokens (`TOKEN_SECRET`) and stores nothing, so one visitor can no longer exhaust a shared token store; only a revoked token is recorded, in its own Durable Object, until it would have expired.
+
+### Fixed
+
+- **The hosted demo no longer lets one visitor log everyone out.** The hosted server drops `POST /admin/revoke-tokens` (its credentials are public), and the `expire_token` tool revokes only the calling token instead of every token. Client credentials are compared in constant time.
+- **Hosted demo sessions survive Durable Object eviction.** The stored `initialize` request is replayed into the rebuilt transport; before, the next call after an idle gap failed with `Server not initialized`.
+- **Hosted demo tasks run at their own pace.** Each task advances only when its step is due (before, every alarm advanced every task), a session runs at most 5 tasks and holds at most 50, and a step is at least 250 ms.
+- **The hosted demo cleans up after itself and follows the session rules.** Unknown session ids write no storage (`/mcp` and `/connect/complete` return `404` / `-32001`), the server always assigns the session id, a concurrent second `initialize` is refused, idle sessions are deleted after 30 minutes and their transport closed, task `ttl` is enforced, request bodies are really capped at 1 MiB (`413`, chunked included), and a non-object JSON body on `/connect/complete` is a `400`.
+
 ## [0.3.1] - 2026-11-29
 
 Follow-up to the 0.3.0 review — the connectors UI no longer offers actions the host refuses, and stored headers are visible and removable while an OAuth mode is selected — plus a hostable version of the all-in-one demo server.
@@ -19,9 +32,6 @@ Follow-up to the 0.3.0 review — the connectors UI no longer offers actions the
 
 ### Fixed
 
-- **The hosted demo no longer lets one visitor log everyone out.** The hosted server drops `POST /admin/revoke-tokens` (its credentials are public), and the `expire_token` tool revokes only the calling token instead of every token. Client credentials are compared in constant time.
-- **Hosted demo sessions survive Durable Object eviction.** The stored `initialize` request is replayed into the rebuilt transport; before, the next call after an idle gap failed with `Server not initialized`.
-- **The hosted demo cleans up after itself.** Unknown session ids write no storage (`/mcp` and `/connect/complete` return `404`), a concurrent second `initialize` is refused, idle sessions are deleted after 30 minutes, expired tokens are swept by an alarm and live tokens are capped at 1000 (`503`), task `ttl` is enforced, and request bodies are really capped at 1 MiB (`413`, chunked included).
 - **The test suite no longer collects stale in-repo worktree copies.** `.claude/worktrees/**` held a second copy of this suite, so ~18 spec files ran twice and the reported test count was inflated; `vitest.config.ts` now excludes it.
 
 **Known limitations:** unchanged from 0.3.0.

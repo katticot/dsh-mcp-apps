@@ -23,7 +23,7 @@
 
 - **交互式 MCP Apps（`ui://`）**：渲染声明了 `_meta.ui.resourceUri` 的工具（[MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview)，SEP-1865），以沙箱 iframe 呈现，自动生成 CSP，带 `Interactive App` 标识与防折叠处理。
 - **内置 MCP Servers 管理界面**：在 **Plugins → MCP Servers**（或 **Plugins → `dsh-mcp-apps`**）中直接添加、探测、编辑、热重载与查看远程 MCP 服务器，无需重启 DSH。
-- **应用操作（`tools/call` 与 `ui/message`）**：按服务器分别管控，`allowAppToolCalls`（默认 `'deny'`）与 `allowAppMessages`（默认 `'approve'`，附带来源标记与限流）。
+- **应用操作（`tools/call` 与 `ui/message`）**：通过 `allowAppToolCalls`（默认 `'deny'`）与 `allowAppMessages`（默认 `'approve'`，附带来源标记与限流）按服务器分别管控。
 - **MCP Elicitation（`form` + `url`）**：以全局浮层（`shell.overlay`）支持 [MCP Elicitation（`2025-11-25`）](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation) 请求，并在收到 `-32042`（`UrlElicitationRequired`）时自动重试一次。
 - **需显式启用的 MCP Tasks**：支持 [MCP Tasks（`2025-11-25`）](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks)（`enableTasks: true`），实时显示任务状态，每个任务均可 **Cancel**。
 - **原生 OAuth**：浏览器 PKCE + DCR（[MCP Authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)），以及机器对机器（M2M）的 [OAuth Client Credentials](https://modelcontextprotocol.io/extensions/auth/oauth-client-credentials)（`io.modelcontextprotocol/oauth-client-credentials`、`client_secret_basic`）。
@@ -42,7 +42,7 @@
 | `headless` / `tui` profile 安全 | 支持 | 支持 |
 | 适配 DSH `^0.2.1-rc.5` | 支持 | 支持 |
 
-对比对象为 `@deepseek-ai/dsh-mcp-client` `0.2.1-rc.5`（npm `next` 标签；`latest` 标签为 `0.0.1-rc.1`），核对日期 2026-12-02。
+对比对象为 `@deepseek-ai/dsh-mcp-client` `0.2.1-rc.5`，即与本插件 DSH peer 版本范围相匹配的版本；`0.2.2-rc.5`（npm `next`）同样缺少上述能力。核对日期 2026-12-02。
 
 ## 环境要求
 
@@ -124,7 +124,7 @@ pnpm dlx @deepseek-ai/dsh@0.2.1-rc.5 plugin --profile web add dsh-mcp-apps
 | `demo_optional_task` | `taskSupport: optional` 路由 —— 宿主对调用做任务增强时即作为任务执行 |
 | `expire_token` | 吊销令牌（本地服务器吊销全部令牌；托管服务器仅吊销调用者的令牌）；下一次调用返回 `401`，DSH 会重新获取令牌 |
 
-这是一个**公开 Demo**：授权服务器是模拟实现（固定 client id/secret、不透明的 300 秒令牌、`/connect` 无需认证），请勿用于任何私密数据。托管服务器没有 `POST /admin/revoke-tokens`（本地服务器有）；可用 `expire_token` 体验令牌被吊销的效果。也可以自行运行：`node scripts/demo-all-in-one-server.mjs` 会在 `127.0.0.1:4321` 上启动同一服务器；或将 [deploy/cloudflare-demo](deploy/cloudflare-demo) 部署到你自己的 Cloudflare 账号（本地用 `npx wrangler dev`，托管用 `npx wrangler deploy`）。
+这是一个**公开 Demo**：授权服务器是模拟实现（固定 client id/secret、300 秒令牌、`/connect` 无需认证），请勿用于任何私密数据。托管服务器没有 `POST /admin/revoke-tokens`（本地服务器有）；可用 `expire_token` 体验令牌被吊销的效果。也可以自行运行：`node scripts/demo-all-in-one-server.mjs` 会在 `127.0.0.1:4321` 上启动同一服务器；或将 [deploy/cloudflare-demo](deploy/cloudflare-demo) 部署到你自己的 Cloudflare 账号（本地用 `npx wrangler dev`，托管用 `npx wrangler deploy`）。
 
 ---
 
