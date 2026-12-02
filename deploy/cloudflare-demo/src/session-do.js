@@ -65,6 +65,20 @@ const MIN_STEP_MS = 250
 const jsonRpcError = (status, id, code, message) =>
   Response.json({ jsonrpc: '2.0', error: { code, message }, id: id ?? null }, { status })
 
+/** A JSON-RPC id worth echoing: a string or a number, otherwise null. */
+const rpcId = message => (typeof message?.id === 'string' || typeof message?.id === 'number' ? message.id : null)
+
+/** The initialize request reduced to what the replay after eviction needs. */
+function replayableInitialize(message) {
+  const { protocolVersion, capabilities, clientInfo } = message.params
+  return JSON.stringify({
+    jsonrpc: '2.0',
+    id: rpcId(message) ?? 0,
+    method: 'initialize',
+    params: { protocolVersion, capabilities, clientInfo: { name: clientInfo.name, version: clientInfo.version } },
+  })
+}
+
 const text = value => ({ content: [{ type: 'text', text: value }] })
 const errorMessage = error => (error instanceof Error ? error.message : String(error))
 
@@ -94,6 +108,14 @@ export class SessionDO extends DurableObject {
     // Built eagerly: `alarm()` runs on fresh instances too, where no request
     // has been served yet, and it needs the task store to advance progress.
     this.taskStore = new StorageTaskStore(ctx.storage)
+    // A task that reaches a terminal status (completed, failed, cancelled) frees its running slot at once.
+    for (const method of ['updateTaskStatus', 'storeTaskResult']) {
+      const original = this.taskStore[method].bind(this.taskStore)
+      this.taskStore[method] = async (taskId, status, ...rest) => {
+        await original(taskId, status, ...rest)
+        if (isTerminal(status)) await ctx.storage.delete(`progress:${taskId}`)
+      }
+    }
   }
 
   async fetch(request) {
@@ -112,7 +134,7 @@ export class SessionDO extends DurableObject {
       try {
         parsed = JSON.parse(raw)
         isInitialize = isInitializeRequest(parsed)
-        if (parsed && !Array.isArray(parsed) && (typeof parsed.id === 'string' || typeof parsed.id === 'number')) id = parsed.id
+        if (parsed && !Array.isArray(parsed)) id = rpcId(parsed)
       } catch {
         // Not JSON: the transport answers with its own parse error.
       }
@@ -126,9 +148,14 @@ export class SessionDO extends DurableObject {
     if (!isInitialize && initBody === undefined) return jsonRpcError(404, id, -32001, 'Session not found')
 
     // Checked here rather than in createTask: the SDK turns an error thrown there into an opaque -32602.
-    if (parsed?.method === 'tools/call' && TASK_TOOLS.has(parsed.params?.name)) {
-      const full = await this.taskCapacityError()
-      if (full) return Response.json({ jsonrpc: '2.0', id, error: { code: -32000, message: full } })
+    const messages = Array.isArray(parsed) ? parsed : [parsed]
+    const taskCalls = messages.filter(message => message?.method === 'tools/call' && TASK_TOOLS.has(message.params?.name))
+    if (taskCalls.length > 0) {
+      const full = await this.taskCapacityError(taskCalls.length)
+      if (full) {
+        const refuse = message => ({ jsonrpc: '2.0', id: rpcId(message), error: { code: -32000, message: full } })
+        return Response.json(Array.isArray(parsed) ? taskCalls.map(refuse) : refuse(parsed))
+      }
     }
 
     if (isInitialize) this.initializing = true
@@ -138,7 +165,8 @@ export class SessionDO extends DurableObject {
       transport = await this.ensure(request.headers.get('x-demo-session-id'), request.headers.get('x-demo-origin'), initBody)
       response = await transport.handleRequest(request)
       if (isInitialize && response.ok) {
-        await this.ctx.storage.put({ initBody: raw, origin: request.headers.get('x-demo-origin') ?? '' })
+        // Only what the replay needs is kept, so an oversized clientInfo is not stored for 30 minutes.
+        await this.ctx.storage.put({ initBody: replayableInitialize(parsed), origin: request.headers.get('x-demo-origin') ?? '' })
       }
     } catch (error) {
       console.warn(`session request failed: ${errorMessage(error)}`)
@@ -362,14 +390,14 @@ export class SessionDO extends DurableObject {
     })
   }
 
-  /** Why this session cannot take another task, or undefined when it can. */
-  async taskCapacityError() {
+  /** Why this session cannot take `count` more tasks, or undefined when it can. */
+  async taskCapacityError(count = 1) {
     const running = await this.ctx.storage.list({ prefix: 'progress:', limit: MAX_RUNNING_TASKS })
-    if (running.size >= MAX_RUNNING_TASKS) {
+    if (running.size + count > MAX_RUNNING_TASKS) {
       return `this session already runs ${MAX_RUNNING_TASKS} tasks; wait for one to finish or cancel one`
     }
     const stored = await this.ctx.storage.list({ prefix: 'task:', limit: MAX_STORED_TASKS })
-    if (stored.size >= MAX_STORED_TASKS) {
+    if (stored.size + count > MAX_STORED_TASKS) {
       return `this session already holds ${MAX_STORED_TASKS} tasks; they are removed when their ttl ends`
     }
     return undefined

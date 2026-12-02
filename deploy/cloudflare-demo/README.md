@@ -50,14 +50,21 @@ each one needs a single, durable owner:
   visitor to fill. A token claiming a lifetime past 300 s is rejected. The signing
   key is `TOKEN_SECRET`; its public fallback lets anyone mint tokens, which grants
   nothing `/token` does not already hand out for the public credentials. Client
-  credentials are compared in constant time.
+  credentials are compared in constant time. Checking revocation costs one extra
+  Durable Object request per `/mcp` call (the token's `AuthDO`, which stores nothing
+  unless the token was revoked).
 - **Revocation.** There is no `POST /admin/revoke-tokens`: the client id/secret are
   public, so any visitor could use it to log everyone out. The `expire_token` tool
   revokes only the token that made the call.
-- **Limits.** Request bodies are capped at 1 MiB (`413`), also for chunked uploads.
+- **Limits.** Request bodies are capped at 1 MiB (`413`), also for chunked uploads,
+  and an `initialize` at 8 KiB (`413`); only its `protocolVersion`, `capabilities` and
+  `clientInfo` name/version are stored for the replay. With the `RATE_LIMITER`
+  binding (in `wrangler.jsonc`: 30 per minute per IP), `/token` and opening a session
+  answer `429` past the limit; other calls are not rate-limited.
   A session runs at most 5 tasks at once and holds at most 50 (a further task call
-  gets a JSON-RPC `-32000` error), and a task step is at least 250 ms. Each task
-  advances only when its own step is due.
+  gets a JSON-RPC `-32000` error, one per call in a batch), and a task step is at least
+  250 ms. Each task advances only when its own step is due, and a cancelled or
+  finished task frees its slot at once.
   `notified` in the `/connect/complete` reply is `false` whenever the server could not
   send `notifications/elicitation/complete`: the session was evicted, has no open
   stream, or its client did not declare URL elicitation.

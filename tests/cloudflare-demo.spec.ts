@@ -37,8 +37,9 @@ class FakeStorage {
     for (const k of key) if (this.data.delete(k)) removed += 1
     return removed
   }
-  async list({ prefix = '' }: { prefix?: string } = {}) {
-    return new Map([...this.data].filter(([k]) => k.startsWith(prefix)).sort(([a], [b]) => (a < b ? -1 : 1)))
+  async list({ prefix = '', limit }: { prefix?: string; limit?: number } = {}) {
+    const rows = [...this.data].filter(([k]) => k.startsWith(prefix)).sort(([a], [b]) => (a < b ? -1 : 1))
+    return new Map(limit === undefined ? rows : rows.slice(0, limit))
   }
   async deleteAll() {
     this.data.clear()
@@ -124,10 +125,11 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-function makeEnv() {
-  const env: { AUTH: ReturnType<typeof namespace>; SESSION: ReturnType<typeof namespace> } = {
+function makeEnv(extra: Json = {}) {
+  const env: { AUTH: ReturnType<typeof namespace>; SESSION: ReturnType<typeof namespace> } & Json = {
     AUTH: namespace(ctx => new AuthDO(ctx, env)),
     SESSION: namespace(ctx => new SessionDO(ctx, env)),
+    ...extra,
   }
   return env
 }
@@ -332,7 +334,7 @@ describe('cloudflare demo worker', () => {
     expect(env.SESSION.storage(sessionId).data.get('oobAuthorized')).toBe(true)
   })
 
-  it('rejects a second initialize for an existing session', async () => {
+  it('refuses initialize with mcp-session-id even for an existing session, which keeps working', async () => {
     const env = makeEnv()
     const token = await issueToken(env)
     const sessionId = await openSession(env, token)
@@ -581,6 +583,132 @@ describe('demo tasks driven by the alarm', () => {
     expect(sixth).toMatchObject({ id: 20, error: { code: -32000 } })
     expect(sixth.error.message).toMatch(/already runs 5 tasks/)
     expect([...env.SESSION.storage(sessionId).data.keys()].filter(k => k.startsWith('task:'))).toHaveLength(5)
+  })
+})
+
+describe('hosted demo limits and flows', () => {
+  const callTool = async (env: ReturnType<typeof makeEnv>, token: string, sessionId: string, name: string, id: number, extra: Json = {}) =>
+    rpcResult(await mcp(env, token, sessionId, { jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: {}, ...extra } }))
+
+  it('refuses an initialize over 8 KiB and stores only what the replay needs', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const big = { ...INITIALIZE, params: { ...INITIALIZE.params, clientInfo: { name: 'spec', version: '1', pad: 'x'.repeat(9000) } } }
+    expect((await mcp(env, token, undefined, big)).status).toBe(413)
+    expect(env.SESSION.instances()).toEqual([])
+
+    const padded = { ...INITIALIZE, params: { ...INITIALIZE.params, clientInfo: { name: 'spec', version: '1', pad: 'x'.repeat(4000) } } }
+    const response = await mcp(env, token, undefined, padded)
+    expect(response.status).toBe(200)
+    await response.text()
+    const stored = JSON.parse(env.SESSION.storage(response.headers.get('mcp-session-id')!).data.get('initBody') as string)
+    expect(stored.params.clientInfo).toEqual({ name: 'spec', version: '1' })
+  })
+
+  it('answers 429 on /token and on a new session once the per-IP rate limit is hit', async () => {
+    const keys: string[] = []
+    let allow = true
+    const env = makeEnv({ RATE_LIMITER: { limit: async ({ key }: { key: string }) => { keys.push(key); return { success: allow } } } })
+    const token = await issueToken(env)
+    allow = false
+    const denied = await call(env, '/token', {
+      method: 'POST',
+      headers: { authorization: basic(), 'content-type': 'application/x-www-form-urlencoded', 'cf-connecting-ip': '203.0.113.9' },
+      body: 'grant_type=client_credentials',
+    })
+    expect(denied.status).toBe(429)
+    expect((await mcp(env, token, undefined, INITIALIZE)).status).toBe(429)
+    expect(env.SESSION.instances()).toEqual([])
+    expect(keys).toContain('token:203.0.113.9')
+    expect(keys.some(key => key.startsWith('session:'))).toBe(true)
+  })
+
+  it('frees a running slot as soon as a task is cancelled', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await openSession(env, token)
+    const ids: string[] = []
+    for (let i = 0; i < 5; i += 1) {
+      ids.push((await callTool(env, token, sessionId, 'demo_long_task', 10 + i, { arguments: { stepMs: 60_000 }, task: { ttl: 600_000 } })).result.task.taskId)
+    }
+    expect((await callTool(env, token, sessionId, 'demo_long_task', 20, { task: { ttl: 600_000 } })).error.message).toMatch(/already runs 5/)
+    await rpcResult(await mcp(env, token, sessionId, { jsonrpc: '2.0', id: 21, method: 'tasks/cancel', params: { taskId: ids[0] } }))
+    expect((await callTool(env, token, sessionId, 'demo_long_task', 22, { task: { ttl: 600_000 } })).result.task.taskId).toBeTruthy()
+  })
+
+  it('caps the tasks a session holds at 50', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await openSession(env, token)
+    const storage = env.SESSION.storage(sessionId)
+    for (let i = 0; i < 50; i += 1) {
+      await storage.put(`task:old${String(i).padStart(2, '0')}`, { task: { taskId: `old${i}`, status: 'completed', ttl: null, createdAt: new Date().toISOString() } })
+    }
+    const refused = await callTool(env, token, sessionId, 'demo_optional_task', 3, { task: { ttl: 60_000 } })
+    expect(refused.error.message).toMatch(/already holds 50 tasks/)
+  })
+
+  it('refuses every task call in a batch that would pass the cap, with each request id', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await openSession(env, token)
+    for (let i = 0; i < 4; i += 1) await callTool(env, token, sessionId, 'demo_long_task', 10 + i, { task: { ttl: 600_000 } })
+    const batch = [5, 6].map(id => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'demo_long_task', arguments: {}, task: { ttl: 600_000 } } }))
+    const response = await call(env, '/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`, accept: 'application/json, text/event-stream', 'content-type': 'application/json',
+        'mcp-protocol-version': LATEST_PROTOCOL_VERSION, 'mcp-session-id': sessionId,
+      },
+      body: JSON.stringify(batch),
+    })
+    const body = (await response.json()) as Json[]
+    expect(body.map(entry => entry.id)).toEqual([5, 6])
+    expect(body.every(entry => entry.error.code === -32000)).toBe(true)
+    expect([...env.SESSION.storage(sessionId).data.keys()].filter(k => k.startsWith('progress:'))).toHaveLength(4)
+  })
+
+  it('runs demo_optional_task as a task when the call is task-augmented', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await openSession(env, token)
+    const created = await callTool(env, token, sessionId, 'demo_optional_task', 3, { task: { ttl: 60_000 } })
+    const taskId = created.result.task.taskId as string
+    expect((env.SESSION.storage(sessionId).data.get(`progress:${taskId}`) as Json).steps).toBe(1)
+  })
+
+  it('completes the out-of-band -32042 flow through /connect/complete', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await openSession(env, token)
+    const first = await callTool(env, token, sessionId, 'demo_oob_auth', 3)
+    expect(first.error.code).toBe(-32042)
+    const { url, elicitationId } = first.error.data.elicitations[0]
+    expect(url).toContain(`session=${sessionId}`)
+
+    const complete = await call(env, '/connect/complete', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ elicitationId, sessionId }).toString(),
+    })
+    expect(complete.status).toBe(200)
+    expect((await callTool(env, token, sessionId, 'demo_oob_auth', 4)).result.content[0].text).toBe('connected')
+  })
+
+  it('escapes the elicitation and session ids on the /connect page', async () => {
+    const env = makeEnv()
+    const page = await (await call(env, `/connect?id=${encodeURIComponent('<script>x</script>')}&session=${encodeURIComponent('"><img>')}`)).text()
+    expect(page).not.toContain('<script>x')
+    expect(page).toContain('&lt;script&gt;x&lt;/script&gt;')
+    expect(page).toContain('&quot;&gt;&lt;img&gt;')
+  })
+
+  it('echoes only a string or number request id', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const response = await mcp(env, token, undefined, { jsonrpc: '2.0', id: { a: 1 }, method: 'tools/list' })
+    expect(response.status).toBe(400)
+    expect(((await response.json()) as Json).id).toBeNull()
   })
 })
 

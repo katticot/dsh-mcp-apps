@@ -5,8 +5,10 @@
  * form/URL/-32042 elicitation, and task-augmented tools — but the state that the
  * Node script kept in module scope now lives in Durable Objects:
  *
- *   AUTH     one instance per revoked token (`revoked:<jti>`); tokens themselves are
- *            stateless HMAC-signed values (token.js)
+ *   AUTH     one instance per token id (`revoked:<jti>`), holding only whether that
+ *            token was revoked; every /mcp request asks its token's instance, and
+ *            only a revoked one stores anything. Tokens are stateless HMAC-signed
+ *            values (token.js)
  *   SESSION  one instance per `mcp-session-id`: McpServer + transport, the
  *            out-of-band authorization flag, and storage-backed task progress
  *
@@ -27,6 +29,8 @@ export { AuthDO, SessionDO }
 const DEFAULT_CLIENT_ID = 'demo-client'
 const DEFAULT_CLIENT_SECRET = 'demo-secret'
 const MAX_BODY_BYTES = 1024 * 1024
+/** An initialize request larger than this is refused; real clients send well under 1 KiB. */
+const MAX_INITIALIZE_BYTES = 8 * 1024
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 const sendJson = (status, body, headers = {}) =>
@@ -110,11 +114,26 @@ async function hasClientCredentials(request, env) {
   return idOk && secretOk
 }
 
+/**
+ * Optional per-IP limit (the `RATE_LIMITER` binding in wrangler.jsonc) on the two
+ * calls that cost the operator something: minting a token and opening a session.
+ */
+async function rateLimited(request, env, action) {
+  if (!env.RATE_LIMITER) return false
+  const ip = request.headers.get('cf-connecting-ip') ?? 'unknown'
+  const { success } = await env.RATE_LIMITER.limit({ key: `${action}:${ip}` })
+  return !success
+}
+
+const tooManyRequests = () => sendJson(429, { error: 'rate_limited' }, { 'retry-after': '60' })
+
 const basicChallenge = () => sendJson(401, { error: 'invalid_client' }, { 'www-authenticate': 'Basic realm="demo"' })
 
-/** Headers copied onto a request forwarded to a Durable Object. */
+/** Headers copied onto a request forwarded to a Durable Object (the body is re-sent, so its framing headers are not). */
 function forwardedHeaders(request, extra) {
   const headers = new Headers(request.headers)
+  headers.delete('content-length')
+  headers.delete('transfer-encoding')
   for (const [key, value] of Object.entries(extra)) headers.set(key, value)
   return headers
 }
@@ -155,6 +174,7 @@ async function route(request, env) {
   if (path === '/token') {
     if (request.method !== 'POST') return methodNotAllowed('POST')
     if (!(await hasClientCredentials(request, env))) return basicChallenge()
+    if (await rateLimited(request, env, 'token')) return tooManyRequests()
     const params = new URLSearchParams(await readCapped(request))
     if (params.get('grant_type') !== 'client_credentials') {
       return sendJson(400, { error: 'unsupported_grant_type' })
@@ -252,15 +272,18 @@ async function route(request, env) {
     } catch {
       return sendJsonRpcError(400, null, -32700, 'Parse error')
     }
+    const id = typeof parsed?.id === 'string' || typeof parsed?.id === 'number' ? parsed.id : null
     if (!isInitializeRequest(parsed)) {
-      return sendJsonRpcError(400, parsed?.id, -32000, 'Bad Request: No valid session ID provided')
+      return sendJsonRpcError(400, id, -32000, 'Bad Request: No valid session ID provided')
     }
+    if (new TextEncoder().encode(raw).byteLength > MAX_INITIALIZE_BYTES) return sendJson(413, { error: 'payload_too_large' })
+    if (await rateLimited(request, env, 'session')) return tooManyRequests()
     const newSessionId = crypto.randomUUID()
     const session = env.SESSION.get(env.SESSION.idFromName(newSessionId))
     return session.fetch(new Request(request.url, {
       method: 'POST',
       headers: forwardedHeaders(request, { 'x-demo-session-id': newSessionId, 'x-demo-origin': origin }),
-      body: JSON.stringify(parsed),
+      body: raw,
     }))
   }
 

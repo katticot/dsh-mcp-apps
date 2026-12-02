@@ -27,7 +27,7 @@
 - **MCP Elicitation（`form` + `url`）**：以全局浮层（`shell.overlay`）支持 [MCP Elicitation（`2025-11-25`）](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation) 请求，并在收到 `-32042`（`UrlElicitationRequired`）时自动重试一次。
 - **需显式启用的 MCP Tasks**：支持 [MCP Tasks（`2025-11-25`）](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks)（`enableTasks: true`），实时显示任务状态，每个任务均可 **Cancel**。
 - **原生 OAuth**：浏览器 PKCE + DCR（[MCP Authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)），以及机器对机器（M2M）的 [OAuth Client Credentials](https://modelcontextprotocol.io/extensions/auth/oauth-client-credentials)（`io.modelcontextprotocol/oauth-client-credentials`、`client_secret_basic`）。
-- **无头环境安全**：在 `tui`/`headless` profile 下同样注册主机侧 MCP 工具（不强制要求 `webServer`）。
+- **无头环境安全**：在 `tui`/`headless` profile 下同样注册宿主侧 MCP 工具（不强制要求 `webServer`）。
 
 ## 功能对比
 
@@ -168,6 +168,6 @@ pnpm test
 
 `./client` 是仅用于加载的浏览器 bundle（不导出 TypeScript 类型声明）。发布流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
-## License
+## 许可证
 
 MIT © [katticot](https://github.com/katticot)

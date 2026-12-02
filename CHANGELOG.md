@@ -15,7 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **The hosted demo no longer lets one visitor log everyone out.** The hosted server drops `POST /admin/revoke-tokens` (its credentials are public), and the `expire_token` tool revokes only the calling token instead of every token. Client credentials are compared in constant time.
 - **Hosted demo sessions survive Durable Object eviction.** The stored `initialize` request is replayed into the rebuilt transport; before, the next call after an idle gap failed with `Server not initialized`.
 - **Hosted demo tasks run at their own pace.** Each task advances only when its step is due (before, every alarm advanced every task), a session runs at most 5 tasks and holds at most 50, and a step is at least 250 ms.
-- **The hosted demo cleans up after itself and follows the session rules.** Unknown session ids write no storage (`/mcp` and `/connect/complete` return `404` / `-32001`), the server always assigns the session id, a concurrent second `initialize` is refused, idle sessions are deleted after 30 minutes and their transport closed, task `ttl` is enforced, request bodies are really capped at 1 MiB (`413`, chunked included), and a non-object JSON body on `/connect/complete` is a `400`.
+- **The hosted demo cleans up after itself and follows the session rules.** Unknown session ids write no storage (`/mcp` returns `404` / `-32001`, `/connect/complete` returns `404`), the server always assigns the session id, a concurrent second `initialize` is refused, idle sessions are deleted after 30 minutes and their transport closed, task `ttl` is enforced, request bodies are really capped at 1 MiB (`413`, chunked included), and a non-object JSON body on `/connect/complete` is a `400`.
+- **The hosted demo bounds what one visitor can store.** An `initialize` over 8 KiB is refused (`413`) and only the fields the replay needs are stored; an optional per-IP rate limit (`RATE_LIMITER`, 30 per minute) covers `/token` and opening a session; a cancelled task frees its slot at once.
 
 ## [0.3.1] - 2026-11-29
 
@@ -264,6 +265,7 @@ Initial release: Universal MCP Apps (SEP-1865) host & UI plugin for DeepSeek Har
 
 [v0.1.0](https://github.com/katticot/dsh-mcp-apps/releases/tag/v0.1.0)
 
+[Unreleased]: https://github.com/katticot/dsh-mcp-apps/compare/v0.3.1...HEAD
 [0.3.1]: https://github.com/katticot/dsh-mcp-apps/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/katticot/dsh-mcp-apps/compare/v0.2.7...v0.3.0
 [0.2.7]: https://github.com/katticot/dsh-mcp-apps/compare/v0.2.6...v0.2.7
