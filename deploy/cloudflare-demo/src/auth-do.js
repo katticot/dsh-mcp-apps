@@ -18,8 +18,10 @@ export class AuthDO extends DurableObject {
         return Response.json(await this.issue())
       case '/__validate':
         return Response.json(await this.validate(((await request.json()) ?? {}).token))
-      case '/__revoke':
-        return Response.json(await this.revokeAll())
+      case '/__revoke': {
+        const body = await request.json().catch(() => null)
+        return Response.json(await this.revoke(body?.token))
+      }
       default:
         return new Response('not found', { status: 404 })
     }
@@ -28,7 +30,9 @@ export class AuthDO extends DurableObject {
   async issue() {
     const bytes = crypto.getRandomValues(new Uint8Array(32))
     const token = btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')
-    const expiresAt = Date.now() + TOKEN_TTL_SECONDS * 1000
+    const now = Date.now()
+    await this.purgeExpired(now)
+    const expiresAt = now + TOKEN_TTL_SECONDS * 1000
     await this.ctx.storage.put(`tok:${token}`, expiresAt)
     return { access_token: token, token_type: 'Bearer', expires_in: TOKEN_TTL_SECONDS }
   }
@@ -44,7 +48,18 @@ export class AuthDO extends DurableObject {
     return { ok: true }
   }
 
-  async revokeAll() {
+  /** Tokens nobody validates again would otherwise sit in storage forever. */
+  async purgeExpired(now) {
+    const issued = await this.ctx.storage.list({ prefix: 'tok:' })
+    const expired = [...issued].filter(([, expiresAt]) => now >= expiresAt).map(([key]) => key)
+    if (expired.length > 0) await this.ctx.storage.delete(expired)
+  }
+
+  /** Revokes one token when given, every token otherwise. */
+  async revoke(token) {
+    if (typeof token === 'string' && token.length > 0) {
+      return { revoked: (await this.ctx.storage.delete(`tok:${token}`)) ? 1 : 0 }
+    }
     const issued = await this.ctx.storage.list({ prefix: 'tok:' })
     if (issued.size > 0) await this.ctx.storage.delete([...issued.keys()])
     return { revoked: issued.size }

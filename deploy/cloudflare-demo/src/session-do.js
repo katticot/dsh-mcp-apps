@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
-import { UrlElicitationRequiredError } from '@modelcontextprotocol/sdk/types.js'
+import { UrlElicitationRequiredError, isInitializeRequest } from '@modelcontextprotocol/sdk/types.js'
 import { InMemoryTaskMessageQueue } from '@modelcontextprotocol/sdk/experimental/tasks/stores/in-memory.js'
 import { CfWorkerJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/cfworker-provider.js'
 import { z } from 'zod'
@@ -48,23 +48,38 @@ const DEMO_FORM_SCHEMA = {
   },
 }
 
+/** A session with no request for this long is deleted, so abandoned sessions do not keep storage forever. */
+const IDLE_MS = 30 * 60_000
+/** `lastSeen` is rewritten at most this often; the idle alarm re-checks, so it may fire up to this early. */
+const TOUCH_EVERY_MS = 60_000
+
+const jsonRpcError = (status, message) =>
+  Response.json({ jsonrpc: '2.0', error: { code: -32000, message }, id: null }, { status })
+
 const text = value => ({ content: [{ type: 'text', text: value }] })
 const errorMessage = error => (error instanceof Error ? error.message : String(error))
 
 /**
  * One Durable Object per MCP session (`idFromName(mcp-session-id)`).
  *
- * The DO is what replaces the local script's single Node process: it owns the
- * McpServer, the transport, the token-consuming task store and the out-of-band
- * authorization flag, so all requests for a session hit the same instance and
- * survive isolate eviction. Task progress runs on `alarm()` because a
- * `setTimeout` loop dies with its isolate.
+ * The DO replaces the local script's single Node process: it owns the McpServer,
+ * the transport, the task store and the out-of-band authorization flag. The
+ * object itself is evicted when idle, and the SDK transport keeps its
+ * "initialized" state only in memory, so the raw `initialize` request is stored
+ * (`initBody`) and replayed into the rebuilt transport on the next request.
+ * `initBody` also marks that the session exists: a request for an id that never
+ * initialized writes nothing. Task progress runs on `alarm()` because a
+ * `setTimeout` loop dies with its isolate; the same single alarm also carries
+ * the idle deadline that deletes the session's storage.
  */
 export class SessionDO extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env)
     this.server = null
     this.transport = null
+    /** Memoized build, so concurrent first requests build (and replay) once. */
+    this.ready = null
+    this.lastTouch = 0
     // Built eagerly: `alarm()` runs on fresh instances too, where no request
     // has been served yet, and it needs the task store to advance progress.
     this.taskStore = new StorageTaskStore(ctx.storage)
@@ -76,17 +91,39 @@ export class SessionDO extends DurableObject {
       const { elicitationId } = await request.json()
       return Response.json(await this.authorize(elicitationId))
     }
-    const sessionId = request.headers.get('x-demo-session-id')
-    await this.ensure(sessionId, request.headers.get('x-demo-origin'))
-    // The transport sets its own mcp-session-id header on initialize and
-    // validates it on every later request.
-    return this.transport.handleRequest(request)
+
+    let raw = ''
+    let isInitialize = false
+    if (request.method === 'POST') {
+      raw = await request.clone().text()
+      try {
+        isInitialize = isInitializeRequest(JSON.parse(raw))
+      } catch {
+        // Not JSON: the transport answers with its own parse error.
+      }
+    }
+
+    const initBody = await this.ctx.storage.get('initBody')
+    if (isInitialize && initBody !== undefined) return jsonRpcError(400, 'Bad Request: session already initialized')
+    if (!isInitialize && initBody === undefined) return jsonRpcError(400, 'Bad Request: Server not initialized')
+
+    const transport = await this.ensure(request.headers.get('x-demo-session-id'), request.headers.get('x-demo-origin'), initBody)
+    const response = await transport.handleRequest(request)
+    if (isInitialize && response.ok) {
+      await this.ctx.storage.put({ initBody: raw, origin: request.headers.get('x-demo-origin') ?? '' })
+    }
+    // A DELETE (or any close) tore the session down while handling the request:
+    // touching now would write `lastSeen` and arm an alarm into the emptied storage.
+    if (this.transport === transport && (initBody !== undefined || (isInitialize && response.ok))) await this.touch()
+    return response
   }
 
   async authorize(elicitationId) {
+    if ((await this.ctx.storage.get('initBody')) === undefined) return { ok: false, notified: false }
     await this.ctx.storage.put('oobAuthorized', true)
     let notified = false
-    if (elicitationId) {
+    // An evicted object has no live stream to notify; the page still reports ok.
+    if (elicitationId && this.server) {
       try {
         await this.server.server.notification({
           method: 'notifications/elicitation/complete',
@@ -100,11 +137,17 @@ export class SessionDO extends DurableObject {
     return { ok: true, notified }
   }
 
-  async ensure(sessionId, origin) {
-    if (this.transport) return
+  ensure(sessionId, origin, initBody) {
+    this.ready ??= this.build(sessionId, origin, initBody).catch(error => {
+      this.ready = this.transport = this.server = null
+      throw error
+    })
+    return this.ready
+  }
+
+  async build(sessionId, origin, initBody) {
     if (!sessionId) throw new Error('missing x-demo-session-id')
     this.origin = origin || (await this.ctx.storage.get('origin')) || ''
-    if (origin) await this.ctx.storage.put('origin', origin)
 
     this.server = new McpServer(
       { name: 'dsh-mcp-apps-demo', version: '1.0.0' },
@@ -122,15 +165,41 @@ export class SessionDO extends DurableObject {
     )
     this.registerTools()
 
-    this.transport = new WebStandardStreamableHTTPServerTransport({
+    const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: () => sessionId,
       enableJsonResponse: false,
     })
-    this.transport.onclose = () => {
-      this.transport = null
-      this.server = null
+    transport.onclose = () => this.teardown()
+    this.transport = transport
+    await this.server.connect(transport)
+
+    if (initBody !== undefined) {
+      // Rebuilt after eviction: replay the stored initialize so the transport
+      // (and the server's view of the client's capabilities) is initialized again.
+      const replay = await transport.handleRequest(new Request('https://session/mcp', {
+        method: 'POST',
+        headers: { accept: 'application/json, text/event-stream', 'content-type': 'application/json' },
+        body: initBody,
+      }))
+      await replay.body?.cancel()
     }
-    await this.server.connect(this.transport)
+    return transport
+  }
+
+  /** Session over (DELETE, idle expiry): drop memory, storage and the alarm. */
+  teardown() {
+    this.transport = this.server = this.ready = null
+    this.ctx.storage.deleteAlarm().catch(error => console.warn(`deleteAlarm failed: ${errorMessage(error)}`))
+    this.ctx.storage.deleteAll().catch(error => console.warn(`deleteAll failed: ${errorMessage(error)}`))
+  }
+
+  /** Records activity for the idle deadline; throttled so it is not a write per request. */
+  async touch() {
+    const now = Date.now()
+    if (now - this.lastTouch < TOUCH_EVERY_MS) return
+    this.lastTouch = now
+    await this.ctx.storage.put('lastSeen', now)
+    if (this.transport) await this.armAlarm()
   }
 
   registerTools() {
@@ -196,11 +265,17 @@ export class SessionDO extends DurableObject {
     })
 
     server.registerTool('expire_token', {
-      description: 'Revoke every issued access token so the next request gets 401 and DSH re-fetches one.',
+      description: 'Revoke the access token used for this request so the next request gets 401 and DSH re-fetches one.',
       inputSchema: {},
-    }, async () => {
+    }, async (_args, extra) => {
+      const token = /^Bearer\s+(.+)$/i.exec(String(extra.requestInfo?.headers?.authorization ?? '').trim())?.[1]
+      if (!token) return text('no bearer token on this request; nothing revoked')
       const auth = this.env.AUTH.get(this.env.AUTH.idFromName('demo-auth'))
-      const { revoked } = await (await auth.fetch('https://auth/__revoke', { method: 'POST' })).json()
+      const { revoked } = await (await auth.fetch('https://auth/__revoke', {
+        method: 'POST',
+        body: JSON.stringify({ token }),
+        headers: { 'content-type': 'application/json' },
+      })).json()
       return text(`revoked ${revoked} token(s); the next request will receive 401`)
     })
 
@@ -246,15 +321,18 @@ export class SessionDO extends DurableObject {
     await this.armAlarm()
   }
 
-  /** One alarm per object, so it is set to the earliest pending step. */
+  /** One alarm per object: the earliest pending task step, or the idle deadline. */
   async armAlarm() {
     const progress = await this.ctx.storage.list({ prefix: 'progress:' })
     const due = [...progress.values()].map(plan => plan.nextAt)
+    const lastSeen = await this.ctx.storage.get('lastSeen')
+    if (typeof lastSeen === 'number') due.push(lastSeen + IDLE_MS)
     if (due.length === 0) await this.ctx.storage.deleteAlarm()
     else await this.ctx.storage.setAlarm(Math.min(...due))
   }
 
   async alarm() {
+    await this.taskStore.sweepExpired()
     const progress = await this.ctx.storage.list({ prefix: 'progress:' })
     let nextAt = Infinity
     for (const [key, plan] of progress) {
@@ -276,6 +354,11 @@ export class SessionDO extends DurableObject {
       await this.ctx.storage.put(key, plan)
       nextAt = Math.min(nextAt, plan.nextAt)
     }
-    if (nextAt !== Infinity) await this.ctx.storage.setAlarm(nextAt)
+    // Running tasks keep the session alive; otherwise it ends at the idle deadline.
+    if (nextAt !== Infinity) return this.ctx.storage.setAlarm(nextAt)
+    const lastSeen = await this.ctx.storage.get('lastSeen')
+    if (typeof lastSeen !== 'number') return
+    if (lastSeen + IDLE_MS <= Date.now()) this.teardown()
+    else await this.ctx.storage.setAlarm(lastSeen + IDLE_MS)
   }
 }

@@ -60,11 +60,40 @@ function parseBearer(header) {
   return /^Bearer\s+(.+)$/i.exec(header.trim())?.[1]
 }
 
+class BodyTooLarge extends Error {}
+
+/** Reads the body as text, stopping as soon as MAX_BODY_BYTES is passed (chunked bodies included). */
 async function readCapped(request) {
-  const raw = await request.text()
-  if (raw.length > MAX_BODY_BYTES) throw new Error('request body too large')
-  return raw
+  if (Number(request.headers.get('content-length')) > MAX_BODY_BYTES) throw new BodyTooLarge('request body too large')
+  if (!request.body) return ''
+  const reader = request.body.getReader()
+  const decoder = new TextDecoder()
+  let total = 0
+  let raw = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.byteLength
+    if (total > MAX_BODY_BYTES) {
+      await reader.cancel()
+      throw new BodyTooLarge('request body too large')
+    }
+    raw += decoder.decode(value, { stream: true })
+  }
+  return raw + decoder.decode()
 }
+
+/** True when the request carries the configured client credentials (HTTP Basic). */
+function hasClientCredentials(request, env) {
+  const credentials = parseBasicAuth(request.headers.get('authorization'))
+  return (
+    credentials !== undefined &&
+    credentials.clientId === (env.CLIENT_ID || DEFAULT_CLIENT_ID) &&
+    credentials.clientSecret === (env.CLIENT_SECRET || DEFAULT_CLIENT_SECRET)
+  )
+}
+
+const basicChallenge = () => sendJson(401, { error: 'invalid_client' }, { 'www-authenticate': 'Basic realm="demo"' })
 
 /** Headers copied onto a request forwarded to a Durable Object. */
 function forwardedHeaders(request, extra) {
@@ -75,134 +104,140 @@ function forwardedHeaders(request, extra) {
 
 export default {
   async fetch(request, env) {
-    const url = new URL(request.url)
-    const origin = url.origin
-    const path = url.pathname
-    const auth = env.AUTH.get(env.AUTH.idFromName('demo-auth'))
-
-    if (path === '/.well-known/oauth-protected-resource' || path === '/.well-known/oauth-protected-resource/mcp') {
-      if (request.method !== 'GET') return methodNotAllowed('GET')
-      return sendJson(200, { resource: `${origin}/mcp`, authorization_servers: [origin] })
+    try {
+      return await route(request, env)
+    } catch (error) {
+      if (error instanceof BodyTooLarge) return sendJson(413, { error: 'payload_too_large' })
+      throw error
     }
+  },
+}
 
-    if (path === '/.well-known/oauth-authorization-server') {
-      if (request.method !== 'GET') return methodNotAllowed('GET')
-      return sendJson(200, {
-        issuer: origin,
-        authorization_endpoint: `${origin}/authorize`,
-        token_endpoint: `${origin}/token`,
-        response_types_supported: ['code'],
-        grant_types_supported: ['client_credentials'],
-        token_endpoint_auth_methods_supported: ['client_secret_basic'],
-      })
+async function route(request, env) {
+  const url = new URL(request.url)
+  const origin = url.origin
+  const path = url.pathname
+  const auth = env.AUTH.get(env.AUTH.idFromName('demo-auth'))
+
+  if (path === '/.well-known/oauth-protected-resource' || path === '/.well-known/oauth-protected-resource/mcp') {
+    if (request.method !== 'GET') return methodNotAllowed('GET')
+    return sendJson(200, { resource: `${origin}/mcp`, authorization_servers: [origin] })
+  }
+
+  if (path === '/.well-known/oauth-authorization-server') {
+    if (request.method !== 'GET') return methodNotAllowed('GET')
+    return sendJson(200, {
+      issuer: origin,
+      authorization_endpoint: `${origin}/authorize`,
+      token_endpoint: `${origin}/token`,
+      response_types_supported: ['code'],
+      grant_types_supported: ['client_credentials'],
+      token_endpoint_auth_methods_supported: ['client_secret_basic'],
+    })
+  }
+
+  if (path === '/token') {
+    if (request.method !== 'POST') return methodNotAllowed('POST')
+    if (!hasClientCredentials(request, env)) return basicChallenge()
+    const params = new URLSearchParams(await readCapped(request))
+    if (params.get('grant_type') !== 'client_credentials') {
+      return sendJson(400, { error: 'unsupported_grant_type' })
     }
+    const issued = await (await auth.fetch('https://auth/__issue', { method: 'POST' })).json()
+    return sendJson(200, issued)
+  }
 
-    if (path === '/token') {
-      if (request.method !== 'POST') return methodNotAllowed('POST')
-      const credentials = parseBasicAuth(request.headers.get('authorization'))
-      const clientId = env.CLIENT_ID || DEFAULT_CLIENT_ID
-      const clientSecret = env.CLIENT_SECRET || DEFAULT_CLIENT_SECRET
-      if (!credentials || credentials.clientId !== clientId || credentials.clientSecret !== clientSecret) {
-        return sendJson(401, { error: 'invalid_client' }, { 'www-authenticate': 'Basic realm="demo"' })
-      }
-      const params = new URLSearchParams(await readCapped(request))
-      if (params.get('grant_type') !== 'client_credentials') {
-        return sendJson(400, { error: 'unsupported_grant_type' })
-      }
-      const issued = await (await auth.fetch('https://auth/__issue', { method: 'POST' })).json()
-      return sendJson(200, issued)
-    }
+  if (path === '/admin/revoke-tokens') {
+    if (request.method !== 'POST') return methodNotAllowed('POST')
+    if (!hasClientCredentials(request, env)) return basicChallenge()
+    return sendJson(200, await (await auth.fetch('https://auth/__revoke', { method: 'POST' })).json())
+  }
 
-    if (path === '/admin/revoke-tokens') {
-      if (request.method !== 'POST') return methodNotAllowed('POST')
-      return sendJson(200, await (await auth.fetch('https://auth/__revoke', { method: 'POST' })).json())
-    }
+  if (path === '/connect') {
+    if (request.method !== 'GET') return methodNotAllowed('GET')
+    const elicitationId = url.searchParams.get('id') ?? ''
+    const sessionId = url.searchParams.get('session') ?? ''
+    return new Response(connectPage(elicitationId, sessionId), {
+      headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
+    })
+  }
 
-    if (path === '/connect') {
-      if (request.method !== 'GET') return methodNotAllowed('GET')
-      const elicitationId = url.searchParams.get('id') ?? ''
-      const sessionId = url.searchParams.get('session') ?? ''
-      return new Response(connectPage(elicitationId, sessionId), {
-        headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
-      })
-    }
-
-    if (path === '/connect/complete') {
-      if (request.method !== 'POST') return methodNotAllowed('POST')
-      const raw = await readCapped(request)
-      const contentType = request.headers.get('content-type') ?? ''
-      let elicitationId = ''
-      let sessionId = ''
-      if (contentType.includes('application/json')) {
-        let parsed = {}
-        try {
-          parsed = raw ? JSON.parse(raw) : {}
-        } catch {
-          return sendJson(400, { ok: false, error: 'invalid_json' })
-        }
-        elicitationId = String(parsed.elicitationId ?? parsed.id ?? '')
-        sessionId = String(parsed.sessionId ?? parsed.session ?? '')
-      } else {
-        const params = new URLSearchParams(raw)
-        elicitationId = params.get('elicitationId') ?? params.get('id') ?? ''
-        sessionId = params.get('sessionId') ?? params.get('session') ?? ''
-      }
-      if (!sessionId) return sendJson(404, { ok: false, error: 'unknown or expired session' })
-      const session = env.SESSION.get(env.SESSION.idFromName(sessionId))
-      const authorized = await session.fetch('https://session/__authorize', {
-        method: 'POST',
-        body: JSON.stringify({ elicitationId }),
-        headers: { 'content-type': 'application/json' },
-      })
-      const { ok, notified } = await authorized.json()
-      return sendJson(ok ? 200 : 404, { ok, sessionId, elicitationId, notified })
-    }
-
-    if (path === '/mcp') {
-      const token = parseBearer(request.headers.get('authorization'))
-      if (!token) return unauthorized(origin)
-      const valid = await (await auth.fetch('https://auth/__validate', {
-        method: 'POST',
-        body: JSON.stringify({ token }),
-        headers: { 'content-type': 'application/json' },
-      })).json()
-      if (!valid.ok) return unauthorized(origin)
-
-      if (request.method !== 'POST' && request.method !== 'GET' && request.method !== 'DELETE') {
-        return methodNotAllowed('POST, GET, DELETE')
-      }
-
-      const sessionId = request.headers.get('mcp-session-id')
-      if (sessionId) {
-        const session = env.SESSION.get(env.SESSION.idFromName(sessionId))
-        return session.fetch(new Request(request.url, {
-          method: request.method,
-          headers: forwardedHeaders(request, { 'x-demo-session-id': sessionId, 'x-demo-origin': origin }),
-          body: request.method === 'GET' ? undefined : await request.text(),
-        }))
-      }
-
-      if (request.method !== 'POST') return sendJsonRpcError(400, null, -32000, 'Bad Request: No valid session ID provided')
-      let parsed
+  if (path === '/connect/complete') {
+    if (request.method !== 'POST') return methodNotAllowed('POST')
+    const raw = await readCapped(request)
+    const contentType = request.headers.get('content-type') ?? ''
+    let elicitationId = ''
+    let sessionId = ''
+    if (contentType.includes('application/json')) {
+      let parsed = {}
       try {
-        parsed = JSON.parse(await readCapped(request))
+        parsed = raw ? JSON.parse(raw) : {}
       } catch {
-        return sendJsonRpcError(400, null, -32700, 'Parse error')
+        return sendJson(400, { ok: false, error: 'invalid_json' })
       }
-      if (!isInitializeRequest(parsed)) {
-        return sendJsonRpcError(400, parsed?.id, -32000, 'Bad Request: No valid session ID provided')
-      }
-      const newSessionId = crypto.randomUUID()
-      const session = env.SESSION.get(env.SESSION.idFromName(newSessionId))
+      elicitationId = String(parsed.elicitationId ?? parsed.id ?? '')
+      sessionId = String(parsed.sessionId ?? parsed.session ?? '')
+    } else {
+      const params = new URLSearchParams(raw)
+      elicitationId = params.get('elicitationId') ?? params.get('id') ?? ''
+      sessionId = params.get('sessionId') ?? params.get('session') ?? ''
+    }
+    if (!sessionId) return sendJson(404, { ok: false, error: 'unknown or expired session' })
+    const session = env.SESSION.get(env.SESSION.idFromName(sessionId))
+    const authorized = await session.fetch('https://session/__authorize', {
+      method: 'POST',
+      body: JSON.stringify({ elicitationId }),
+      headers: { 'content-type': 'application/json' },
+    })
+    const { ok, notified } = await authorized.json()
+    return sendJson(ok ? 200 : 404, { ok, sessionId, elicitationId, notified })
+  }
+
+  if (path === '/mcp') {
+    const token = parseBearer(request.headers.get('authorization'))
+    if (!token) return unauthorized(origin)
+    const valid = await (await auth.fetch('https://auth/__validate', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+      headers: { 'content-type': 'application/json' },
+    })).json()
+    if (!valid.ok) return unauthorized(origin)
+
+    if (request.method !== 'POST' && request.method !== 'GET' && request.method !== 'DELETE') {
+      return methodNotAllowed('POST, GET, DELETE')
+    }
+
+    const sessionId = request.headers.get('mcp-session-id')
+    if (sessionId) {
+      const session = env.SESSION.get(env.SESSION.idFromName(sessionId))
       return session.fetch(new Request(request.url, {
-        method: 'POST',
-        headers: forwardedHeaders(request, { 'x-demo-session-id': newSessionId, 'x-demo-origin': origin }),
-        body: JSON.stringify(parsed),
+        method: request.method,
+        headers: forwardedHeaders(request, { 'x-demo-session-id': sessionId, 'x-demo-origin': origin }),
+        body: request.method === 'GET' ? undefined : await readCapped(request),
       }))
     }
 
-    return sendJson(404, { error: 'not_found' })
-  },
+    if (request.method !== 'POST') return sendJsonRpcError(400, null, -32000, 'Bad Request: No valid session ID provided')
+    let parsed
+    const raw = await readCapped(request)
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      return sendJsonRpcError(400, null, -32700, 'Parse error')
+    }
+    if (!isInitializeRequest(parsed)) {
+      return sendJsonRpcError(400, parsed?.id, -32000, 'Bad Request: No valid session ID provided')
+    }
+    const newSessionId = crypto.randomUUID()
+    const session = env.SESSION.get(env.SESSION.idFromName(newSessionId))
+    return session.fetch(new Request(request.url, {
+      method: 'POST',
+      headers: forwardedHeaders(request, { 'x-demo-session-id': newSessionId, 'x-demo-origin': origin }),
+      body: JSON.stringify(parsed),
+    }))
+  }
+
+  return sendJson(404, { error: 'not_found' })
 }
 
 function escapeHtml(value) {

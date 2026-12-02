@@ -1,0 +1,424 @@
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js'
+
+// The worker is plain JS written for workerd. It runs here against a Map-backed
+// fake of Durable Object storage, so no wrangler/workerd is needed.
+vi.mock('cloudflare:workers', () => ({
+  DurableObject: class {
+    ctx: unknown
+    env: unknown
+    constructor(ctx: unknown, env: unknown) {
+      this.ctx = ctx
+      this.env = env
+    }
+  },
+}))
+// The SDK's cfworker provider needs @cfworker/json-schema, which is only
+// installed under deploy/cloudflare-demo; Ajv is equivalent in Node.
+vi.mock('@modelcontextprotocol/sdk/validation/cfworker-provider.js', async () => {
+  const ajv = await import('@modelcontextprotocol/sdk/validation/ajv-provider.js')
+  return { CfWorkerJsonSchemaValidator: ajv.AjvJsonSchemaValidator }
+})
+
+class FakeStorage {
+  data = new Map<string, unknown>()
+  alarm: number | null = null
+  async get(key: string) {
+    return this.data.get(key)
+  }
+  async put(key: string | Record<string, unknown>, value?: unknown) {
+    if (typeof key === 'string') this.data.set(key, value)
+    else for (const [k, v] of Object.entries(key)) this.data.set(k, v)
+  }
+  async delete(key: string | string[]) {
+    if (!Array.isArray(key)) return this.data.delete(key)
+    let removed = 0
+    for (const k of key) if (this.data.delete(k)) removed += 1
+    return removed
+  }
+  async list({ prefix = '' }: { prefix?: string } = {}) {
+    return new Map([...this.data].filter(([k]) => k.startsWith(prefix)).sort(([a], [b]) => (a < b ? -1 : 1)))
+  }
+  async deleteAll() {
+    this.data.clear()
+  }
+  async setAlarm(time: number) {
+    this.alarm = time
+  }
+  async deleteAlarm() {
+    this.alarm = null
+  }
+}
+
+interface DurableObjectLike {
+  fetch(request: Request): Promise<Response>
+  alarm?: () => Promise<void>
+}
+
+function namespace(make: (ctx: { storage: FakeStorage }) => DurableObjectLike) {
+  const storages = new Map<string, FakeStorage>()
+  const instances = new Map<string, DurableObjectLike>()
+  const storage = (id: string) => {
+    let found = storages.get(id)
+    if (!found) storages.set(id, (found = new FakeStorage()))
+    return found
+  }
+  const instance = (id: string) => {
+    let found = instances.get(id)
+    if (!found) instances.set(id, (found = make({ storage: storage(id) })))
+    return found
+  }
+  return {
+    idFromName: (name: string) => name,
+    get: (id: string) => ({
+      fetch: (input: string | Request, init?: RequestInit) =>
+        instance(id).fetch(input instanceof Request ? input : new Request(input, init)),
+    }),
+    storage,
+    instance,
+    /** Drops the in-memory object but keeps its storage, like a Durable Object eviction. */
+    evict: (id: string) => instances.delete(id),
+    /** Ids that have a storage object, i.e. were ever addressed. */
+    instances: () => [...storages.keys()],
+  }
+}
+
+type Json = Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
+
+interface Worker {
+  fetch: (request: Request, env: unknown) => Promise<Response>
+}
+interface DoClass {
+  new (ctx: { storage: FakeStorage }, env: unknown): DurableObjectLike
+}
+
+let worker: Worker
+let AuthDO: DoClass
+let SessionDO: DoClass
+let StorageTaskStore: new (storage: FakeStorage) => {
+  createTask(options: { ttl?: number }): Promise<{ taskId: string }>
+  storeTaskResult(taskId: string, status: string, result: unknown): Promise<void>
+  getTaskResult(taskId: string): Promise<unknown>
+}
+
+beforeAll(async () => {
+  const dir = fileURLToPath(new URL('../deploy/cloudflare-demo/src/', import.meta.url))
+  const load = (file: string) => import(pathToFileURL(dir + file).href) as Promise<Json>
+  worker = (await load('index.js')).default as Worker
+  AuthDO = (await load('auth-do.js')).AuthDO as DoClass
+  SessionDO = (await load('session-do.js')).SessionDO as DoClass
+  StorageTaskStore = (await load('task-store.js')).StorageTaskStore as typeof StorageTaskStore
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+})
+
+function makeEnv() {
+  const env: { AUTH: ReturnType<typeof namespace>; SESSION: ReturnType<typeof namespace> } = {
+    AUTH: namespace(ctx => new AuthDO(ctx, env)),
+    SESSION: namespace(ctx => new SessionDO(ctx, env)),
+  }
+  return env
+}
+
+const basic = (id = 'demo-client', secret = 'demo-secret') => `Basic ${Buffer.from(`${id}:${secret}`).toString('base64')}`
+
+const call = (env: unknown, path: string, init?: RequestInit) =>
+  worker.fetch(new Request(`https://demo.test${path}`, init), env)
+
+async function issueToken(env: unknown): Promise<string> {
+  const response = await call(env, '/token', {
+    method: 'POST',
+    headers: { authorization: basic(), 'content-type': 'application/x-www-form-urlencoded' },
+    body: 'grant_type=client_credentials',
+  })
+  expect(response.status).toBe(200)
+  return ((await response.json()) as Json).access_token as string
+}
+
+function mcp(env: unknown, token: string, sessionId: string | undefined, message: Json | undefined, method = 'POST') {
+  const headers: Record<string, string> = {
+    authorization: `Bearer ${token}`,
+    accept: 'application/json, text/event-stream',
+    'content-type': 'application/json',
+    'mcp-protocol-version': LATEST_PROTOCOL_VERSION,
+  }
+  if (sessionId) headers['mcp-session-id'] = sessionId
+  return call(env, '/mcp', { method, headers, body: message ? JSON.stringify(message) : undefined })
+}
+
+/** The JSON-RPC message carried by a (single-event) SSE response. */
+async function rpcResult(response: Response): Promise<Json> {
+  const body = await response.text()
+  const data = body.split('\n').find(line => line.startsWith('data:'))
+  return JSON.parse((data ?? body).replace(/^data:\s*/, '')) as Json
+}
+
+const INITIALIZE = {
+  jsonrpc: '2.0',
+  id: 1,
+  method: 'initialize',
+  params: { protocolVersion: LATEST_PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'spec', version: '1' } },
+}
+
+async function openSession(env: unknown, token: string): Promise<string> {
+  const response = await mcp(env, token, undefined, INITIALIZE)
+  expect(response.status).toBe(200)
+  const sessionId = response.headers.get('mcp-session-id')
+  expect(sessionId).toBeTruthy()
+  await response.text()
+  const initialized = await mcp(env, token, sessionId!, { jsonrpc: '2.0', method: 'notifications/initialized' })
+  expect(initialized.status).toBe(202)
+  return sessionId!
+}
+
+const listTools = (env: unknown, token: string, sessionId: string, id = 2) =>
+  mcp(env, token, sessionId, { jsonrpc: '2.0', id, method: 'tools/list' })
+
+const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0))
+
+describe('cloudflare demo worker', () => {
+  it('requires the client credentials on /admin/revoke-tokens', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+
+    expect((await call(env, '/admin/revoke-tokens', { method: 'POST' })).status).toBe(401)
+    expect((await call(env, '/admin/revoke-tokens', { method: 'POST', headers: { authorization: basic('x', 'y') } })).status).toBe(401)
+    expect((await mcp(env, token, undefined, INITIALIZE)).status).toBe(200)
+
+    const revoked = await call(env, '/admin/revoke-tokens', { method: 'POST', headers: { authorization: basic() } })
+    expect(revoked.status).toBe(200)
+    expect(((await revoked.json()) as Json).revoked).toBe(1)
+    expect((await mcp(env, token, undefined, INITIALIZE)).status).toBe(401)
+  })
+
+  it('expire_token revokes only the calling token', async () => {
+    const env = makeEnv()
+    const mine = await issueToken(env)
+    const other = await issueToken(env)
+    const sessionId = await openSession(env, mine)
+
+    const result = await rpcResult(await mcp(env, mine, sessionId, {
+      jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'expire_token', arguments: {} },
+    }))
+    expect(result.result.content[0].text).toMatch(/revoked 1 token/)
+
+    expect((await listTools(env, mine, sessionId)).status).toBe(401)
+    expect((await mcp(env, other, undefined, INITIALIZE)).status).toBe(200)
+  })
+
+  it('purges expired tokens when a new one is issued', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const env = makeEnv()
+    await issueToken(env)
+    vi.setSystemTime(Date.now() + 6 * 60_000)
+    await issueToken(env)
+    expect([...env.AUTH.storage('demo-auth').data.keys()].filter(k => k.startsWith('tok:'))).toHaveLength(1)
+  })
+
+  it('rejects oversized bodies, including chunked ones, with 413', async () => {
+    const env = makeEnv()
+    const big = 'a'.repeat(1024 * 1024 + 1)
+    const headers = { authorization: basic(), 'content-type': 'application/x-www-form-urlencoded' }
+
+    expect((await call(env, '/token', { method: 'POST', headers, body: big })).status).toBe(413)
+
+    const chunked = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const chunk = new TextEncoder().encode('a'.repeat(256 * 1024))
+        for (let i = 0; i < 5; i += 1) controller.enqueue(chunk)
+        controller.close()
+      },
+    })
+    const response = await call(env, '/token', { method: 'POST', headers, body: chunked, duplex: 'half' } as RequestInit)
+    expect(response.status).toBe(413)
+  })
+
+  it('does not create sessions for ids that never initialized', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+
+    const response = await listTools(env, token, 'bogus')
+    expect(response.status).toBe(400)
+    expect(env.SESSION.storage('bogus').data.size).toBe(0)
+    expect(env.SESSION.storage('bogus').alarm).toBeNull()
+
+    const complete = await call(env, '/connect/complete', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ elicitationId: 'e', sessionId: 'bogus' }),
+    })
+    expect(complete.status).toBe(404)
+    expect(env.SESSION.storage('bogus').data.size).toBe(0)
+  })
+
+  it('authorizes a real session from /connect/complete', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await openSession(env, token)
+
+    const complete = await call(env, '/connect/complete', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ elicitationId: 'e', sessionId }),
+    })
+    expect(complete.status).toBe(200)
+    expect(env.SESSION.storage(sessionId).data.get('oobAuthorized')).toBe(true)
+  })
+
+  it('rejects a second initialize for an existing session', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await openSession(env, token)
+    const again = await mcp(env, token, sessionId, INITIALIZE)
+    expect(again.status).toBe(400)
+    expect(((await again.json()) as Json).error.message).toBe('Bad Request: session already initialized')
+    expect((await listTools(env, token, sessionId)).status).toBe(200)
+  })
+
+  it('does not mark a session initialized when initialize fails', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const response = await call(env, '/mcp', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, accept: 'text/plain', 'content-type': 'application/json' },
+      body: JSON.stringify(INITIALIZE),
+    })
+    expect(response.ok).toBe(false)
+    const sessions = [...env.SESSION.instances()]
+    expect(sessions.every(id => !env.SESSION.storage(id).data.has('initBody'))).toBe(true)
+  })
+
+  it('caps the body on /connect/complete, /mcp initialize and the session forward path', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await openSession(env, token)
+    const big = 'a'.repeat(1024 * 1024 + 1)
+
+    const complete = await call(env, '/connect/complete', { method: 'POST', headers: { 'content-type': 'application/json' }, body: big })
+    expect(complete.status).toBe(413)
+    expect((await mcp(env, token, undefined, { ...INITIALIZE, pad: big })).status).toBe(413)
+    expect((await mcp(env, token, sessionId, { jsonrpc: '2.0', id: 5, method: 'tools/list', pad: big })).status).toBe(413)
+  })
+
+  describe('session eviction and expiry', () => {
+    it('serves tools/list after the Durable Object was evicted', async () => {
+      const unhandled = vi.fn()
+      process.on('unhandledRejection', unhandled)
+      try {
+        const env = makeEnv()
+        const token = await issueToken(env)
+        const sessionId = await openSession(env, token)
+        env.SESSION.evict(sessionId)
+
+        const response = await listTools(env, token, sessionId)
+        expect(response.status).toBe(200)
+        const names = ((await rpcResult(response)).result.tools as { name: string }[]).map(t => t.name)
+        expect(names).toContain('demo_oob_auth')
+        await flush()
+        expect(unhandled).not.toHaveBeenCalled()
+      } finally {
+        process.off('unhandledRejection', unhandled)
+      }
+    })
+
+    it('builds once for concurrent requests after eviction', async () => {
+      const env = makeEnv()
+      const token = await issueToken(env)
+      const sessionId = await openSession(env, token)
+      env.SESSION.evict(sessionId)
+
+      const build = vi.spyOn(SessionDO.prototype as unknown as { build: () => Promise<unknown> }, 'build')
+      const responses = await Promise.all([listTools(env, token, sessionId, 10), listTools(env, token, sessionId, 11)])
+      expect(responses.map(r => r.status)).toEqual([200, 200])
+      expect(build).toHaveBeenCalledTimes(1)
+      await Promise.all(responses.map(r => r.text()))
+    })
+
+    it('forgets the session after DELETE', async () => {
+      const env = makeEnv()
+      const token = await issueToken(env)
+      const sessionId = await openSession(env, token)
+
+      expect((await mcp(env, token, sessionId, undefined, 'DELETE')).status).toBe(200)
+      await flush()
+      expect(env.SESSION.storage(sessionId).data.size).toBe(0)
+      expect(env.SESSION.storage(sessionId).alarm).toBeNull()
+      expect((await listTools(env, token, sessionId)).status).toBe(400)
+    })
+
+    it('leaves nothing behind when an evicted session is deleted', async () => {
+      const env = makeEnv()
+      const token = await issueToken(env)
+      const sessionId = await openSession(env, token)
+      env.SESSION.evict(sessionId)
+
+      expect((await mcp(env, token, sessionId, undefined, 'DELETE')).status).toBe(200)
+      await flush()
+      expect(env.SESSION.storage(sessionId).data.size).toBe(0)
+      expect(env.SESSION.storage(sessionId).alarm).toBeNull()
+    })
+
+    it('does nothing on an alarm with no lastSeen and no progress rows', async () => {
+      const env = makeEnv()
+      const instance = env.SESSION.instance('empty')
+      await instance.alarm!()
+      expect(env.SESSION.storage('empty').data.size).toBe(0)
+      expect(env.SESSION.storage('empty').alarm).toBeNull()
+    })
+
+    it('deletes an idle session on its alarm, but not before it is idle', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      const env = makeEnv()
+      const token = await issueToken(env)
+      const sessionId = await openSession(env, token)
+      const storage = env.SESSION.storage(sessionId)
+      const start = Date.now()
+      expect(storage.alarm).toBe(start + 30 * 60_000)
+
+      vi.setSystemTime(start + 10 * 60_000)
+      await env.SESSION.instance(sessionId).alarm!()
+      expect(storage.data.size).toBeGreaterThan(0)
+      expect(storage.alarm).toBe(start + 30 * 60_000)
+
+      vi.setSystemTime(start + 31 * 60_000)
+      await env.SESSION.instance(sessionId).alarm!()
+      await flush()
+      expect(storage.data.size).toBe(0)
+      expect(storage.alarm).toBeNull()
+      expect((await listTools(env, await issueToken(env), sessionId)).status).toBe(400)
+    })
+
+    it('keeps a session with a running task past the idle deadline', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      const env = makeEnv()
+      const token = await issueToken(env)
+      const sessionId = await openSession(env, token)
+      const storage = env.SESSION.storage(sessionId)
+      await storage.put('progress:t1', { steps: 3, stepMs: 1000, doneText: 'x', step: 1, nextAt: Date.now() })
+      await storage.put('task:t1', { task: { taskId: 't1', status: 'working', ttl: null, createdAt: new Date().toISOString(), lastUpdatedAt: new Date().toISOString() } })
+
+      vi.setSystemTime(Date.now() + 31 * 60_000)
+      await env.SESSION.instance(sessionId).alarm!()
+      await flush()
+      expect(storage.data.has('initBody')).toBe(true)
+      expect(storage.alarm).not.toBeNull()
+    })
+  })
+})
+
+describe('StorageTaskStore ttl', () => {
+  it('does not serve a result once the task is past its ttl', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const store = new StorageTaskStore(new FakeStorage())
+    const { taskId } = await store.createTask({ ttl: 1000 })
+    await store.storeTaskResult(taskId, 'completed', { content: [] })
+    await expect(store.getTaskResult(taskId)).resolves.toBeTruthy()
+
+    vi.setSystemTime(Date.now() + 2000)
+    await expect(store.getTaskResult(taskId)).rejects.toThrow(/not found/)
+  })
+})

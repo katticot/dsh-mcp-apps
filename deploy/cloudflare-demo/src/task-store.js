@@ -33,7 +33,7 @@ export class StorageTaskStore {
   }
 
   async getTask(taskId) {
-    const entry = await this.storage.get(TASK_PREFIX + taskId)
+    const entry = await this.live(taskId)
     return entry ? { ...entry.task } : null
   }
 
@@ -67,7 +67,8 @@ export class StorageTaskStore {
 
   async listTasks(cursor) {
     const entries = await this.storage.list({ prefix: TASK_PREFIX })
-    const ids = [...entries.keys()].map(key => key.slice(TASK_PREFIX.length))
+    const now = Date.now()
+    const ids = [...entries].filter(([, entry]) => !isExpired(entry.task, now)).map(([key]) => key.slice(TASK_PREFIX.length))
     const start = cursor ? ids.indexOf(cursor) + 1 : 0
     if (cursor && start === 0) throw new Error(`Invalid cursor: ${cursor}`)
     const page = ids.slice(start, start + PAGE_SIZE)
@@ -76,11 +77,37 @@ export class StorageTaskStore {
     return { tasks, nextCursor }
   }
 
-  async require(taskId) {
+  /** The stored entry, or null once it is missing or past its ttl (an expired row is deleted). */
+  async live(taskId) {
     const entry = await this.storage.get(TASK_PREFIX + taskId)
+    if (!entry) return null
+    if (isExpired(entry.task, Date.now())) {
+      await this.storage.delete([TASK_PREFIX + taskId, `progress:${taskId}`])
+      return null
+    }
+    return entry
+  }
+
+  /** Deletes every task past its ttl, with its progress row. */
+  async sweepExpired() {
+    const now = Date.now()
+    const entries = await this.storage.list({ prefix: TASK_PREFIX })
+    const keys = []
+    for (const [key, entry] of entries) {
+      if (isExpired(entry.task, now)) keys.push(key, `progress:${key.slice(TASK_PREFIX.length)}`)
+    }
+    if (keys.length > 0) await this.storage.delete(keys)
+  }
+
+  async require(taskId) {
+    const entry = await this.live(taskId)
     if (!entry) throw new Error(`Task with ID ${taskId} not found`)
     return entry
   }
+}
+
+export function isExpired(task, now) {
+  return typeof task.ttl === 'number' && Date.parse(task.createdAt) + task.ttl < now
 }
 
 export function isTerminal(status) {
