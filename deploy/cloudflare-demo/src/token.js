@@ -6,10 +6,9 @@
  * (see AuthDO), in its own Durable Object, until it would have expired anyway.
  *
  * The signing key is `env.TOKEN_SECRET` (set it with `wrangler secret put
- * TOKEN_SECRET`). The fallback key is public, so anyone could mint tokens with
- * it; that grants nothing `/token` does not already hand out for the public
- * demo credentials, because a token claiming a lifetime past TOKEN_TTL_SECONDS
- * is rejected.
+ * TOKEN_SECRET`). The fallback key is public, so without the secret anyone can
+ * mint tokens offline: that skips the `/token` rate limit, though a token still
+ * cannot claim a lifetime past TOKEN_TTL_SECONDS. The worker logs a warning.
  */
 
 /** Access-token TTL, matching the local demo server. */
@@ -27,11 +26,19 @@ function fromBase64Url(value) {
   return Uint8Array.from(atob(padded), character => character.charCodeAt(0))
 }
 
+let warned = false
+
 function signingKey(env) {
+  if (!env.TOKEN_SECRET && !warned) {
+    warned = true
+    console.warn('TOKEN_SECRET is not set: tokens are signed with the public fallback key, so anyone can mint them offline and skip the /token rate limit')
+  }
   const secret = env.TOKEN_SECRET || DEFAULT_TOKEN_SECRET
   let key = keys.get(secret)
   if (!key) {
     key = crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify'])
+    // A failed import is not cached, so the next request retries it.
+    key.catch(() => keys.delete(secret))
     keys.set(secret, key)
   }
   return key

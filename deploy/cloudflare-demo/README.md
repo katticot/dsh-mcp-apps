@@ -44,13 +44,16 @@ each one needs a single, durable owner:
   addressing a Durable Object.
 - **Expiry.** A session with no request for 30 minutes (and no running task) is
   deleted, storage and alarm included (activity is recorded at most once a minute, so up to a minute early); `DELETE /mcp` does the same immediately.
-  An open `GET` stream does not count as activity. Tasks past their `ttl` are no
-  longer served, and idle expiry also closes the live transport.
+  An open `GET` stream does not count as activity. Every session is also deleted two
+  hours after it opened, however active, so pinging cannot keep one alive. Tasks past
+  their `ttl` are no longer served, and expiry also closes the live transport, ending
+  any open stream.
 - **Tokens.** Issuing a token stores nothing, so `/token` has no store for one
   visitor to fill. A token claiming a lifetime past 300 s is rejected. The signing
-  key is `TOKEN_SECRET`; its public fallback lets anyone mint tokens, which grants
-  nothing `/token` does not already hand out for the public credentials. Client
-  credentials are compared in constant time. Checking revocation costs one extra
+  key is `TOKEN_SECRET`. Without it the worker logs a warning and signs with a public
+  fallback key, so anyone can mint tokens offline and skip the `/token` rate limit
+  (the 300 s lifetime cap still holds). Client credentials are compared in constant
+  time. Checking revocation costs one extra
   Durable Object request per `/mcp` call (the token's `AuthDO`, which stores nothing
   unless the token was revoked).
 - **Revocation.** There is no `POST /admin/revoke-tokens`: the client id/secret are
@@ -59,15 +62,20 @@ each one needs a single, durable owner:
 - **Limits.** Request bodies are capped at 1 MiB (`413`), also for chunked uploads,
   and an `initialize` at 8 KiB (`413`); only its `protocolVersion`, `capabilities` and
   `clientInfo` name/version are stored for the replay. With the `RATE_LIMITER`
-  binding (in `wrangler.jsonc`: 30 per minute per IP), `/token` and opening a session
-  answer `429` past the limit; other calls are not rate-limited.
+  binding (in `wrangler.jsonc`: 30 per minute per IPv4 address or IPv6 /64), `/token`
+  and opening a session answer `429` past the limit. Cloudflare counts this limit per
+  location and eventually consistently, so it is approximate. Other calls are not
+  rate-limited.
   A session runs at most 5 tasks at once and holds at most 50 (a further task call
-  gets a JSON-RPC `-32000` error, one per call in a batch), and a task step is at least
-  250 ms. Each task advances only when its own step is due, and a cancelled or
-  finished task frees its slot at once.
-  `notified` in the `/connect/complete` reply is `false` whenever the server could not
-  send `notifications/elicitation/complete`: the session was evicted, has no open
-  stream, or its client did not declare URL elicitation.
+  gets a JSON-RPC `-32000` error; a batch containing one is refused whole, with an
+  error for every request in it), and a task step is at least 250 ms. The cap is
+  reserved when a call is admitted, so concurrent calls cannot overrun it; a call that
+  never starts its task frees the slot after 30 s. Each task advances only when its
+  own step is due, and a cancelled or finished task frees its slot at once.
+  `notified` in the `/connect/complete` reply is `true` only when the client holds an
+  open `GET` stream and the notification was sent on it; otherwise (no stream, an
+  evicted session, or a failed send) it is `false`. The `/connect` page refuses to be
+  framed.
 
 ## Run locally
 
@@ -85,9 +93,9 @@ forbids. `SessionDO` passes `CfWorkerJsonSchemaValidator` instead, and
 ## Deploy
 
 ```bash
-npx wrangler deploy
-npx wrangler secret put TOKEN_SECRET    # recommended; signs access tokens
+npx wrangler secret put TOKEN_SECRET    # first, so no deploy signs with the public key
 npx wrangler secret put CLIENT_SECRET   # optional; defaults to demo-secret
+npx wrangler deploy
 curl -s https://dsh-demo-all-in-one.<account>.workers.dev/.well-known/oauth-protected-resource
 ```
 
@@ -120,3 +128,7 @@ Then point DSH at `https://<worker-host>/mcp`:
   session whose id it knows. Ids are random UUIDs that only that session's client
   and its `/connect` links carry.
 - No `wrangler.jsonc` route/custom domain; the workers.dev URL is enough for a demo.
+- A visitor can hold up to 30 new sessions a minute per address for up to two hours
+  each, and every live session with an open stream or a pending elicitation keeps its
+  Durable Object in memory, which the operator pays for. The rate limit and the
+  lifetime bound this; they do not remove it.

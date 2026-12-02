@@ -59,6 +59,10 @@ const MAX_RUNNING_TASKS = 5
 const MAX_STORED_TASKS = 50
 /** Tools that create a task, so their calls are checked against the caps before they run. */
 const TASK_TOOLS = new Set(['demo_long_task', 'demo_optional_task'])
+/** How long an admitted task call holds its slot before startTask() records it. */
+const RESERVATION_MS = 30_000
+/** A session is deleted this long after it was opened, however active, so pinging cannot keep one alive forever. */
+const MAX_LIFETIME_MS = 2 * 60 * 60_000
 /** Shortest task step, so a task cannot make the alarm fire every few milliseconds. */
 const MIN_STEP_MS = 250
 
@@ -104,6 +108,15 @@ export class SessionDO extends DurableObject {
     this.ready = null
     /** Set while an initialize is in flight, so a concurrent second one is refused before `initBody` is written. */
     this.initializing = false
+    /**
+     * Expiry times of task calls admitted but not yet recorded as `progress:` rows.
+     * Counted with the stored rows and taken synchronously after the check, so
+     * concurrent calls that interleave at storage awaits cannot all pass the cap.
+     * startTask() consumes one; a call that never starts a task frees its slot when
+     * the reservation expires. (The transport answers before the tool handler runs,
+     * so the request's own lifetime cannot release it.)
+     */
+    this.reservations = []
     this.lastTouch = 0
     // Built eagerly: `alarm()` runs on fresh instances too, where no request
     // has been served yet, and it needs the task store to advance progress.
@@ -151,10 +164,12 @@ export class SessionDO extends DurableObject {
     const messages = Array.isArray(parsed) ? parsed : [parsed]
     const taskCalls = messages.filter(message => message?.method === 'tools/call' && TASK_TOOLS.has(message.params?.name))
     if (taskCalls.length > 0) {
-      const full = await this.taskCapacityError(taskCalls.length)
+      const full = await this.reserveTaskSlots(taskCalls.length)
       if (full) {
+        // A batch is refused whole, with one error per request, so no request in it goes unanswered.
         const refuse = message => ({ jsonrpc: '2.0', id: rpcId(message), error: { code: -32000, message: full } })
-        return Response.json(Array.isArray(parsed) ? taskCalls.map(refuse) : refuse(parsed))
+        if (!Array.isArray(parsed)) return Response.json(refuse(parsed))
+        return Response.json(parsed.filter(message => message && 'id' in message).map(refuse))
       }
     }
 
@@ -166,7 +181,11 @@ export class SessionDO extends DurableObject {
       response = await transport.handleRequest(request)
       if (isInitialize && response.ok) {
         // Only what the replay needs is kept, so an oversized clientInfo is not stored for 30 minutes.
-        await this.ctx.storage.put({ initBody: replayableInitialize(parsed), origin: request.headers.get('x-demo-origin') ?? '' })
+        await this.ctx.storage.put({
+          initBody: replayableInitialize(parsed),
+          origin: request.headers.get('x-demo-origin') ?? '',
+          openedAt: Date.now(),
+        })
       }
     } catch (error) {
       console.warn(`session request failed: ${errorMessage(error)}`)
@@ -184,8 +203,9 @@ export class SessionDO extends DurableObject {
     if ((await this.ctx.storage.get('initBody')) === undefined) return { ok: false, notified: false }
     await this.ctx.storage.put('oobAuthorized', true)
     let notified = false
-    // An evicted object has no live stream to notify; the page still reports ok.
-    if (elicitationId && this.server) {
+    // The transport drops a notification silently when no GET stream is open, so only
+    // count it as delivered when one is. An evicted object has no stream at all.
+    if (elicitationId && this.server && this.hasOpenStream()) {
       try {
         await this.server.server.notification({
           method: 'notifications/elicitation/complete',
@@ -197,6 +217,12 @@ export class SessionDO extends DurableObject {
       }
     }
     return { ok: true, notified }
+  }
+
+  /** Whether the client holds the standalone GET (SSE) stream, the only path for an unsolicited notification. */
+  hasOpenStream() {
+    // SDK internal (WebStandardStreamableHTTPServerTransport); no public accessor exists.
+    return this.transport?._streamMapping?.get(this.transport._standaloneSseStreamId) !== undefined
   }
 
   ensure(sessionId, origin, initBody) {
@@ -390,27 +416,44 @@ export class SessionDO extends DurableObject {
     })
   }
 
-  /** Why this session cannot take `count` more tasks, or undefined when it can. */
-  async taskCapacityError(count = 1) {
-    const running = await this.ctx.storage.list({ prefix: 'progress:', limit: MAX_RUNNING_TASKS })
-    if (running.size + count > MAX_RUNNING_TASKS) {
+  /**
+   * Reserves `count` task slots, or returns why the session cannot take them.
+   * Both storage reads happen first; the check and the reservation then run with
+   * no await between them, so interleaved calls cannot all see the same free slot.
+   */
+  async reserveTaskSlots(count) {
+    const [running, stored] = await Promise.all([
+      this.ctx.storage.list({ prefix: 'progress:', limit: MAX_RUNNING_TASKS }),
+      this.ctx.storage.list({ prefix: 'task:', limit: MAX_STORED_TASKS }),
+    ])
+    const pending = this.pendingTasks()
+    if (running.size + pending + count > MAX_RUNNING_TASKS) {
       return `this session already runs ${MAX_RUNNING_TASKS} tasks; wait for one to finish or cancel one`
     }
-    const stored = await this.ctx.storage.list({ prefix: 'task:', limit: MAX_STORED_TASKS })
-    if (stored.size + count > MAX_STORED_TASKS) {
+    if (stored.size + pending + count > MAX_STORED_TASKS) {
       return `this session already holds ${MAX_STORED_TASKS} tasks; they are removed when their ttl ends`
     }
+    const expiresAt = Date.now() + RESERVATION_MS
+    for (let i = 0; i < count; i += 1) this.reservations.push(expiresAt)
     return undefined
   }
 
-  /** Backstop for the check in fetch(), e.g. for a call that raced it. */
+  /** Live reservations (expired ones are dropped). */
+  pendingTasks() {
+    const now = Date.now()
+    this.reservations = this.reservations.filter(expiresAt => expiresAt > now)
+    return this.reservations.length
+  }
+
+  /** Backstop for the check in fetch(); this call's own reservation is already counted there. */
   async assertTaskCapacity() {
-    const full = await this.taskCapacityError()
-    if (full) throw new Error(full)
+    const running = await this.ctx.storage.list({ prefix: 'progress:', limit: MAX_RUNNING_TASKS })
+    if (running.size >= MAX_RUNNING_TASKS) throw new Error(`this session already runs ${MAX_RUNNING_TASKS} tasks`)
   }
 
   /** Records the plan for a task and arms the alarm that drives it. */
   async startTask(taskId, { steps, stepMs, doneText }) {
+    this.reservations.shift()
     await this.taskStore.updateTaskStatus(taskId, 'working', `Step 1/${steps}...`)
     await this.ctx.storage.put(`progress:${taskId}`, { steps, stepMs, doneText, step: 1, nextAt: Date.now() + stepMs })
     await this.armAlarm()
@@ -422,11 +465,15 @@ export class SessionDO extends DurableObject {
     const due = [...progress.values()].map(plan => plan.nextAt)
     const lastSeen = await this.ctx.storage.get('lastSeen')
     if (typeof lastSeen === 'number') due.push(lastSeen + IDLE_MS)
+    const openedAt = await this.ctx.storage.get('openedAt')
+    if (typeof openedAt === 'number') due.push(openedAt + MAX_LIFETIME_MS)
     if (due.length === 0) await this.ctx.storage.deleteAlarm()
     else await this.ctx.storage.setAlarm(Math.min(...due))
   }
 
   async alarm() {
+    const openedAt = await this.ctx.storage.get('openedAt')
+    if (typeof openedAt === 'number' && openedAt + MAX_LIFETIME_MS <= Date.now()) return this.expire()
     await this.taskStore.sweepExpired()
     const progress = await this.ctx.storage.list({ prefix: 'progress:' })
     let nextAt = Infinity
@@ -455,11 +502,12 @@ export class SessionDO extends DurableObject {
       await this.ctx.storage.put(key, plan)
       nextAt = Math.min(nextAt, plan.nextAt)
     }
-    // Running tasks keep the session alive; otherwise it ends at the idle deadline.
-    if (nextAt !== Infinity) return this.ctx.storage.setAlarm(nextAt)
+    // Running tasks keep the session alive (up to its lifetime); otherwise it ends at the idle deadline.
+    const lifetimeEnd = typeof openedAt === 'number' ? openedAt + MAX_LIFETIME_MS : Infinity
+    if (nextAt !== Infinity) return this.ctx.storage.setAlarm(Math.min(nextAt, lifetimeEnd))
     const lastSeen = await this.ctx.storage.get('lastSeen')
     if (typeof lastSeen !== 'number') return
     if (lastSeen + IDLE_MS <= Date.now()) await this.expire()
-    else await this.ctx.storage.setAlarm(lastSeen + IDLE_MS)
+    else await this.ctx.storage.setAlarm(Math.min(lastSeen + IDLE_MS, lifetimeEnd))
   }
 }

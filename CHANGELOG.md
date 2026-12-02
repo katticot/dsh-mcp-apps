@@ -16,7 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Hosted demo sessions survive Durable Object eviction.** The stored `initialize` request is replayed into the rebuilt transport; before, the next call after an idle gap failed with `Server not initialized`.
 - **Hosted demo tasks run at their own pace.** Each task advances only when its step is due (before, every alarm advanced every task), a session runs at most 5 tasks and holds at most 50, and a step is at least 250 ms.
 - **The hosted demo cleans up after itself and follows the session rules.** Unknown session ids write no storage (`/mcp` returns `404` / `-32001`, `/connect/complete` returns `404`), the server always assigns the session id, a concurrent second `initialize` is refused, idle sessions are deleted after 30 minutes and their transport closed, task `ttl` is enforced, request bodies are really capped at 1 MiB (`413`, chunked included), and a non-object JSON body on `/connect/complete` is a `400`.
-- **The hosted demo bounds what one visitor can store.** An `initialize` over 8 KiB is refused (`413`) and only the fields the replay needs are stored; an optional per-IP rate limit (`RATE_LIMITER`, 30 per minute) covers `/token` and opening a session; a cancelled task frees its slot at once.
+- **The hosted demo bounds what one visitor can store or hold open.** An `initialize` over 8 KiB is refused (`413`) and only the fields the replay needs are stored; an optional, approximate rate limit (`RATE_LIMITER`, 30 per minute per IPv4 address or IPv6 /64) covers `/token` and opening a session; a session lasts at most two hours; the task cap is reserved atomically, a cancelled task frees its slot at once, and a batch refused at the cap is answered for every request.
+- **`notified` on `/connect/complete` is true only when the notification was actually sent** on an open `GET` stream. The `/connect` page refuses to be framed.
 
 ## [0.3.1] - 2026-11-29
 

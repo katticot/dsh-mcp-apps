@@ -98,6 +98,7 @@ interface DoClass {
 }
 
 let worker: Worker
+let clientKey: (ip: string) => string
 let AuthDO: DoClass
 let SessionDO: DoClass
 let tokens: {
@@ -113,7 +114,9 @@ let StorageTaskStore: new (storage: FakeStorage) => {
 beforeAll(async () => {
   const dir = fileURLToPath(new URL('../deploy/cloudflare-demo/src/', import.meta.url))
   const load = (file: string) => import(pathToFileURL(dir + file).href) as Promise<Json>
-  worker = (await load('index.js')).default as Worker
+  const index = await load('index.js')
+  worker = index.default as Worker
+  clientKey = index.clientKey as typeof clientKey
   AuthDO = (await load('auth-do.js')).AuthDO as DoClass
   SessionDO = (await load('session-do.js')).SessionDO as DoClass
   tokens = (await load('token.js')) as typeof tokens
@@ -668,6 +671,47 @@ describe('hosted demo limits and flows', () => {
     expect([...env.SESSION.storage(sessionId).data.keys()].filter(k => k.startsWith('progress:'))).toHaveLength(4)
   })
 
+  it('answers every request in a batch refused at the cap, task calls or not', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await openSession(env, token)
+    for (let i = 0; i < 5; i += 1) await callTool(env, token, sessionId, 'demo_long_task', 10 + i, { task: { ttl: 600_000 } })
+    const batch = [
+      { jsonrpc: '2.0', id: 'list', method: 'tools/list' },
+      { jsonrpc: '2.0', id: 'task', method: 'tools/call', params: { name: 'demo_long_task', arguments: {}, task: { ttl: 600_000 } } },
+      { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 'x' } },
+    ]
+    const response = await call(env, '/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`, accept: 'application/json, text/event-stream', 'content-type': 'application/json',
+        'mcp-protocol-version': LATEST_PROTOCOL_VERSION, 'mcp-session-id': sessionId,
+      },
+      body: JSON.stringify(batch),
+    })
+    expect(((await response.json()) as Json[]).map(entry => entry.id)).toEqual(['list', 'task'])
+  })
+
+  it('admits only up to the cap when task calls interleave at storage awaits', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await openSession(env, token)
+    for (let i = 0; i < 3; i += 1) await callTool(env, token, sessionId, 'demo_long_task', 10 + i, { arguments: { stepMs: 60_000 }, task: { ttl: 600_000 } })
+    // Yield a macrotask inside every list(), as a real storage read can, so the checks of concurrent calls interleave.
+    const storage = env.SESSION.storage(sessionId)
+    const list = storage.list.bind(storage)
+    vi.spyOn(storage, 'list').mockImplementation(async options => {
+      await new Promise(resolve => setTimeout(resolve, 0))
+      return list(options)
+    })
+    const results = await Promise.all(Array.from({ length: 8 }, (_, i) =>
+      callTool(env, token, sessionId, 'demo_long_task', 100 + i, { arguments: { stepMs: 60_000 }, task: { ttl: 600_000 } })))
+    expect(results.filter(r => r.result?.task).length).toBe(2)
+    // Refused up front with the readable error, not by the createTask backstop (an opaque -32602).
+    expect(results.filter(r => !r.result?.task).every(r => r.error?.code === -32000)).toBe(true)
+    expect([...storage.data.keys()].filter(k => k.startsWith('progress:'))).toHaveLength(5)
+  })
+
   it('runs demo_optional_task as a task when the call is task-augmented', async () => {
     const env = makeEnv()
     const token = await issueToken(env)
@@ -695,9 +739,12 @@ describe('hosted demo limits and flows', () => {
     expect((await callTool(env, token, sessionId, 'demo_oob_auth', 4)).result.content[0].text).toBe('connected')
   })
 
-  it('escapes the elicitation and session ids on the /connect page', async () => {
+  it('escapes the elicitation and session ids on the /connect page, which refuses framing', async () => {
     const env = makeEnv()
-    const page = await (await call(env, `/connect?id=${encodeURIComponent('<script>x</script>')}&session=${encodeURIComponent('"><img>')}`)).text()
+    const response = await call(env, `/connect?id=${encodeURIComponent('<script>x</script>')}&session=${encodeURIComponent('"><img>')}`)
+    expect(response.headers.get('content-security-policy')).toBe("frame-ancestors 'none'")
+    expect(response.headers.get('x-frame-options')).toBe('DENY')
+    const page = await response.text()
     expect(page).not.toContain('<script>x')
     expect(page).toContain('&lt;script&gt;x&lt;/script&gt;')
     expect(page).toContain('&quot;&gt;&lt;img&gt;')
@@ -712,19 +759,85 @@ describe('hosted demo limits and flows', () => {
   })
 })
 
-describe('idle expiry with an open stream', () => {
-  it('closes the live transport when the idle alarm deletes the session', async () => {
+describe('idle expiry and session lifetime', () => {
+  it('ends an open GET stream when the idle alarm deletes the session', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     const env = makeEnv()
     const token = await issueToken(env)
     const sessionId = await openSession(env, token)
-    const instance = env.SESSION.instance(sessionId) as unknown as { transport: { close(): Promise<void> }; alarm(): Promise<void> }
-    const close = vi.spyOn(instance.transport, 'close')
+    const stream = await mcp(env, token, sessionId, undefined, 'GET')
+    expect(stream.status).toBe(200)
+    expect(stream.headers.get('content-type')).toContain('text/event-stream')
+    const reader = stream.body!.getReader()
 
     vi.setSystemTime(Date.now() + 31 * 60_000)
-    await instance.alarm()
-    expect(close).toHaveBeenCalledTimes(1)
+    await env.SESSION.instance(sessionId).alarm!()
+    // The stream ends instead of outliving its deleted session.
+    for (;;) if ((await reader.read()).done) break
     expect(env.SESSION.storage(sessionId).data.size).toBe(0)
+  })
+
+  it('deletes a session two hours after it opened, however active', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await openSession(env, token)
+    const storage = env.SESSION.storage(sessionId)
+    const opened = storage.data.get('openedAt') as number
+    expect(typeof opened).toBe('number')
+
+    // Active right up to the limit: lastSeen is fresh, so only the lifetime ends it.
+    vi.setSystemTime(opened + 2 * 60 * 60_000)
+    await storage.put('lastSeen', Date.now())
+    await env.SESSION.instance(sessionId).alarm!()
+    await flush()
+    expect(storage.data.size).toBe(0)
+    expect((await listTools(env, await issueToken(env), sessionId)).status).toBe(404)
+  })
+})
+
+describe('notified on /connect/complete', () => {
+  const urlCapable = { ...INITIALIZE, params: { ...INITIALIZE.params, capabilities: { elicitation: { form: {}, url: {} } } } }
+  async function open(env: ReturnType<typeof makeEnv>, token: string) {
+    const opened = await mcp(env, token, undefined, urlCapable)
+    const sessionId = opened.headers.get('mcp-session-id')!
+    await opened.text()
+    await mcp(env, token, sessionId, { jsonrpc: '2.0', method: 'notifications/initialized' })
+    return sessionId
+  }
+  const complete = (env: ReturnType<typeof makeEnv>, sessionId: string) =>
+    call(env, '/connect/complete', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ elicitationId: 'e1', sessionId }) })
+
+  it('is false when the client has no GET stream open, even though it declared URL elicitation', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await open(env, token)
+    expect(await (await complete(env, sessionId)).json()).toMatchObject({ ok: true, notified: false })
+  })
+
+  it('is true, and the notification arrives, when the GET stream is open', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await open(env, token)
+    const stream = await mcp(env, token, sessionId, undefined, 'GET')
+    const reader = stream.body!.getReader()
+    expect(await (await complete(env, sessionId)).json()).toMatchObject({ ok: true, notified: true })
+
+    const decoder = new TextDecoder()
+    let seen = ''
+    while (!seen.includes('notifications/elicitation/complete')) seen += decoder.decode((await reader.read()).value)
+    expect(seen).toContain('"elicitationId":"e1"')
+    await reader.cancel()
+  })
+})
+
+describe('rate-limit keys', () => {
+  it('keys IPv4 by address and IPv6 by its /64', () => {
+    expect(clientKey('203.0.113.9')).toBe('203.0.113.9')
+    expect(clientKey('2001:db8:1:2:aaaa::1')).toBe('2001:db8:1:2::/64')
+    expect(clientKey('2001:0DB8:0001:0002:ffff:0:0:2')).toBe('2001:db8:1:2::/64')
+    expect(clientKey('2001:db8::1')).toBe('2001:db8:0:0::/64')
+    expect(clientKey('::1')).toBe('0:0:0:0::/64')
   })
 })
 

@@ -39,7 +39,7 @@
 | MCP Elicitation（`form` + `url` + `-32042`） | 支持 | 不支持 |
 | MCP Tasks（`enableTasks` + 取消） | 支持 | 不支持 |
 | 按服务器管控应用操作 | 支持 | 不适用 |
-| `headless` / `tui` profile 安全 | 支持 | 支持 |
+| Headless / `tui` profile 安全 | 支持 | 支持 |
 | 适配 DSH `^0.2.1-rc.5` | 支持 | 支持 |
 
 对比对象为 `@deepseek-ai/dsh-mcp-client` `0.2.1-rc.5`，即与本插件 DSH peer 版本范围相匹配的版本；`0.2.2-rc.5`（npm `next`）同样缺少上述能力。核对日期 2026-12-02。
@@ -153,7 +153,7 @@ flowchart LR
 - **`${VAR}` 没有展开**：`DSH_*`、形似密钥的变量名（`KEY`/`PASSWORD`/`SECRET`/`TOKEN`）以及 agent socket 默认被拦截，除非列在该服务器的 `allowedVars` 中（仅限 YAML）。
 - **应用按钮无反应**：`allowAppToolCalls` 默认为 `'deny'`。设为 `'approve'`（需要有进行中的 agent 回合）或 `'allow'`（仅限 YAML）。
 - **远程连接被拒绝**：明文 `http://` 仅允许回环地址（`localhost`、`127.0.0.1`、`::1`）；其他地址请使用 `https://`。
-- **加载时报插件重复错误**：删除 `dsh-mcp-apps` 遗留的 `- insert:` 块（见 [Migrating from 0.2.2 or Earlier](docs/configuration.md#migrating-from-022-or-earlier)），并用 `pnpm dlx @deepseek-ai/dsh@0.2.1-rc.5 --profile web --dump-config` 验证。
+- **加载时报插件重复错误**：删除 `dsh-mcp-apps` 遗留的 `- insert:` 块（见[从 0.2.2 或更早版本迁移](docs/configuration.md#migrating-from-022-or-earlier)，英文），并用 `pnpm dlx @deepseek-ai/dsh@0.2.1-rc.5 --profile web --dump-config` 验证。
 - **peer 不兼容错误**：`0.2.5+` 需要 DSH `^0.2.1-rc.5`；请按上方表格匹配插件与 DSH 版本。
 - **OAuth 弹窗失败**：默认情况下登录回调由本机的回环监听器完成，因此只有在 DSH 主机上的浏览器中才能成功；从其他设备使用 DSH 时，请在 YAML 中设置 `externalUrl`，并确保该浏览器能访问它。PKCE verifier 10 分钟后过期。如果回调地址变了，请清除 `~/.dsh/mcp-apps/oauth/<server>.json`。
 

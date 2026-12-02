@@ -13,9 +13,12 @@
  *            out-of-band authorization flag, and storage-backed task progress
  *
  * Run locally: npx wrangler dev --port 8787   (then point DSH at http://127.0.0.1:8787/mcp)
- * Deploy:      npx wrangler deploy            (optionally: wrangler secret put CLIENT_SECRET)
+ * Deploy:      npx wrangler secret put TOKEN_SECRET, then npx wrangler deploy
  *
- * Env: CLIENT_ID / CLIENT_SECRET (default demo-client / demo-secret — demo only).
+ * Env: TOKEN_SECRET signs access tokens (token.js; a public fallback is used, with a
+ *      warning, when it is unset). CLIENT_ID / CLIENT_SECRET (default demo-client /
+ *      demo-secret — demo only). RATE_LIMITER (wrangler.jsonc binding, optional):
+ *      per-IP limit on /token and on opening a session.
  * Unlike the local server there is no POST /admin/revoke-tokens: with public
  * credentials it would let any visitor revoke everyone's token.
  */
@@ -121,8 +124,18 @@ async function hasClientCredentials(request, env) {
 async function rateLimited(request, env, action) {
   if (!env.RATE_LIMITER) return false
   const ip = request.headers.get('cf-connecting-ip') ?? 'unknown'
-  const { success } = await env.RATE_LIMITER.limit({ key: `${action}:${ip}` })
+  const { success } = await env.RATE_LIMITER.limit({ key: `${action}:${clientKey(ip)}` })
   return !success
+}
+
+/** IPv4 as is; IPv6 by its /64 prefix, since one client usually holds a whole /64. */
+export function clientKey(ip) {
+  if (!ip.includes(':')) return ip
+  const [head, tail = ''] = ip.split('::')
+  const left = head ? head.split(':') : []
+  const right = tail ? tail.split(':') : []
+  const groups = [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right]
+  return `${groups.slice(0, 4).map(group => group.toLowerCase().replace(/^0+(?=.)/, '')).join(':')}::/64`
 }
 
 const tooManyRequests = () => sendJson(429, { error: 'rate_limited' }, { 'retry-after': '60' })
@@ -190,7 +203,13 @@ async function route(request, env) {
     const elicitationId = url.searchParams.get('id') ?? ''
     const sessionId = url.searchParams.get('session') ?? ''
     return new Response(connectPage(elicitationId, sessionId), {
-      headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
+      headers: {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+        // The page has one button that authorizes a session; it must not be framed.
+        'content-security-policy': "frame-ancestors 'none'",
+        'x-frame-options': 'DENY',
+      },
     })
   }
 
