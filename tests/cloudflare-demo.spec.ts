@@ -43,6 +43,9 @@ class FakeStorage {
   async deleteAll() {
     this.data.clear()
   }
+  async getAlarm() {
+    return this.alarm
+  }
   async setAlarm(time: number) {
     this.alarm = time
   }
@@ -181,18 +184,25 @@ const listTools = (env: unknown, token: string, sessionId: string, id = 2) =>
 const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0))
 
 describe('cloudflare demo worker', () => {
-  it('requires the client credentials on /admin/revoke-tokens', async () => {
+  it('has no admin revoke route, so the public credentials cannot log everyone out', async () => {
     const env = makeEnv()
     const token = await issueToken(env)
 
-    expect((await call(env, '/admin/revoke-tokens', { method: 'POST' })).status).toBe(401)
-    expect((await call(env, '/admin/revoke-tokens', { method: 'POST', headers: { authorization: basic('x', 'y') } })).status).toBe(401)
+    const revoke = await call(env, '/admin/revoke-tokens', { method: 'POST', headers: { authorization: basic() } })
+    expect(revoke.status).toBe(404)
     expect((await mcp(env, token, undefined, INITIALIZE)).status).toBe(200)
+  })
 
-    const revoked = await call(env, '/admin/revoke-tokens', { method: 'POST', headers: { authorization: basic() } })
-    expect(revoked.status).toBe(200)
-    expect(((await revoked.json()) as Json).revoked).toBe(1)
-    expect((await mcp(env, token, undefined, INITIALIZE)).status).toBe(401)
+  it('rejects a wrong client id or a wrong secret on /token', async () => {
+    const env = makeEnv()
+    const headers = (authorization?: string) => ({
+      'content-type': 'application/x-www-form-urlencoded',
+      ...(authorization ? { authorization } : {}),
+    })
+    for (const authorization of [undefined, basic('x', 'demo-secret'), basic('demo-client', 'x'), 'Basic !!!']) {
+      const response = await call(env, '/token', { method: 'POST', headers: headers(authorization), body: 'grant_type=client_credentials' })
+      expect(response.status).toBe(401)
+    }
   })
 
   it('expire_token revokes only the calling token', async () => {
@@ -210,13 +220,35 @@ describe('cloudflare demo worker', () => {
     expect((await mcp(env, other, undefined, INITIALIZE)).status).toBe(200)
   })
 
-  it('purges expired tokens when a new one is issued', async () => {
+  it('purges expired tokens on the alarm, not on /token', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     const env = makeEnv()
+    const storage = env.AUTH.storage('demo-auth')
     await issueToken(env)
+    expect(storage.alarm).not.toBeNull()
+
+    const list = vi.spyOn(storage, 'list')
     vi.setSystemTime(Date.now() + 6 * 60_000)
     await issueToken(env)
-    expect([...env.AUTH.storage('demo-auth').data.keys()].filter(k => k.startsWith('tok:'))).toHaveLength(1)
+    expect(list).not.toHaveBeenCalled()
+    expect([...storage.data.keys()].filter(k => k.startsWith('tok:'))).toHaveLength(2)
+
+    await env.AUTH.instance('demo-auth').alarm!()
+    expect([...storage.data.keys()].filter(k => k.startsWith('tok:'))).toHaveLength(1)
+    expect(storage.data.get('live')).toBe(1)
+    expect(storage.alarm).not.toBeNull()
+  })
+
+  it('answers 503 on /token once the live-token cap is reached', async () => {
+    const env = makeEnv()
+    await env.AUTH.storage('demo-auth').put('live', 1000)
+    const response = await call(env, '/token', {
+      method: 'POST',
+      headers: { authorization: basic(), 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'grant_type=client_credentials',
+    })
+    expect(response.status).toBe(503)
+    expect(((await response.json()) as Json).error).toBe('temporarily_unavailable')
   })
 
   it('rejects oversized bodies, including chunked ones, with 413', async () => {
@@ -241,8 +273,9 @@ describe('cloudflare demo worker', () => {
     const env = makeEnv()
     const token = await issueToken(env)
 
-    const response = await listTools(env, token, 'bogus')
-    expect(response.status).toBe(400)
+    const response = await listTools(env, token, 'bogus', 7)
+    expect(response.status).toBe(404)
+    expect(await response.json()).toMatchObject({ id: 7, error: { code: -32001, message: 'Session not found' } })
     expect(env.SESSION.storage('bogus').data.size).toBe(0)
     expect(env.SESSION.storage('bogus').alarm).toBeNull()
 
@@ -275,8 +308,20 @@ describe('cloudflare demo worker', () => {
     const sessionId = await openSession(env, token)
     const again = await mcp(env, token, sessionId, INITIALIZE)
     expect(again.status).toBe(400)
-    expect(((await again.json()) as Json).error.message).toBe('Bad Request: session already initialized')
+    expect(await again.json()).toMatchObject({ id: 1, error: { message: 'Bad Request: session already initialized' } })
     expect((await listTools(env, token, sessionId)).status).toBe(200)
+  })
+
+  it('accepts only one of two concurrent initialize requests for the same session', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const responses = await Promise.all([mcp(env, token, 'race', INITIALIZE), mcp(env, token, 'race', INITIALIZE)])
+    expect(responses.map(r => r.status).sort()).toEqual([200, 400])
+    // Refused by the session's own guard, before the second request reaches the transport.
+    const loser = responses.find(r => r.status === 400)!
+    expect(await loser.json()).toMatchObject({ error: { message: 'Bad Request: session already initialized' } })
+    await responses.find(r => r.status === 200)!.text()
+    expect(env.SESSION.storage('race').data.has('initBody')).toBe(true)
   })
 
   it('does not mark a session initialized when initialize fails', async () => {
@@ -288,8 +333,10 @@ describe('cloudflare demo worker', () => {
       body: JSON.stringify(INITIALIZE),
     })
     expect(response.ok).toBe(false)
-    const sessions = [...env.SESSION.instances()]
-    expect(sessions.every(id => !env.SESSION.storage(id).data.has('initBody'))).toBe(true)
+    // The worker addressed exactly one new session object, and it stored nothing.
+    const sessions = env.SESSION.instances()
+    expect(sessions).toHaveLength(1)
+    expect(env.SESSION.storage(sessions[0]).data.size).toBe(0)
   })
 
   it('caps the body on /connect/complete, /mcp initialize and the session forward path', async () => {
@@ -311,13 +358,20 @@ describe('cloudflare demo worker', () => {
       try {
         const env = makeEnv()
         const token = await issueToken(env)
-        const sessionId = await openSession(env, token)
+        const init = { ...INITIALIZE, params: { ...INITIALIZE.params, capabilities: { elicitation: { form: {}, url: {} } } } }
+        const opened = await mcp(env, token, undefined, init)
+        const sessionId = opened.headers.get('mcp-session-id')!
+        await opened.text()
+        expect((await mcp(env, token, sessionId, { jsonrpc: '2.0', method: 'notifications/initialized' })).status).toBe(202)
         env.SESSION.evict(sessionId)
 
         const response = await listTools(env, token, sessionId)
         expect(response.status).toBe(200)
         const names = ((await rpcResult(response)).result.tools as { name: string }[]).map(t => t.name)
         expect(names).toContain('demo_oob_auth')
+        // The replayed initialize restored the client's capabilities, not just the transport's flag.
+        const rebuilt = env.SESSION.instance(sessionId) as unknown as { server: { server: { getClientCapabilities(): Json } } }
+        expect(rebuilt.server.server.getClientCapabilities()).toMatchObject({ elicitation: { form: {}, url: {} } })
         await flush()
         expect(unhandled).not.toHaveBeenCalled()
       } finally {
@@ -347,7 +401,7 @@ describe('cloudflare demo worker', () => {
       await flush()
       expect(env.SESSION.storage(sessionId).data.size).toBe(0)
       expect(env.SESSION.storage(sessionId).alarm).toBeNull()
-      expect((await listTools(env, token, sessionId)).status).toBe(400)
+      expect((await listTools(env, token, sessionId)).status).toBe(404)
     })
 
     it('leaves nothing behind when an evicted session is deleted', async () => {
@@ -389,7 +443,7 @@ describe('cloudflare demo worker', () => {
       await flush()
       expect(storage.data.size).toBe(0)
       expect(storage.alarm).toBeNull()
-      expect((await listTools(env, await issueToken(env), sessionId)).status).toBe(400)
+      expect((await listTools(env, await issueToken(env), sessionId)).status).toBe(404)
     })
 
     it('keeps a session with a running task past the idle deadline', async () => {

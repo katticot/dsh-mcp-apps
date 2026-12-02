@@ -124,7 +124,7 @@ pnpm dlx @deepseek-ai/dsh@0.2.1-rc.5 plugin --profile web add dsh-mcp-apps
 | `demo_optional_task` | `taskSupport: optional` 路由 —— 宿主对调用做任务增强时即作为任务执行 |
 | `expire_token` | 吊销令牌（本地服务器吊销全部令牌；托管服务器仅吊销调用者的令牌）；下一次调用返回 `401`，DSH 会重新获取令牌 |
 
-这是一个**公开 Demo**：授权服务器是模拟实现（固定 client id/secret、不透明的 300 秒令牌、`/connect` 无需认证），请勿用于任何私密数据。在托管服务器上，`POST /admin/revoke-tokens` 需要以 HTTP Basic 方式提供 client id/secret。也可以自行运行：`node scripts/demo-all-in-one-server.mjs` 会在 `127.0.0.1:4321` 上启动同一服务器；或将 [deploy/cloudflare-demo](deploy/cloudflare-demo) 部署到你自己的 Cloudflare 账号（本地用 `npx wrangler dev`，托管用 `npx wrangler deploy`）。
+这是一个**公开 Demo**：授权服务器是模拟实现（固定 client id/secret、不透明的 300 秒令牌、`/connect` 无需认证），请勿用于任何私密数据。托管服务器没有 `POST /admin/revoke-tokens`（本地服务器有）；可用 `expire_token` 体验令牌被吊销的效果。也可以自行运行：`node scripts/demo-all-in-one-server.mjs` 会在 `127.0.0.1:4321` 上启动同一服务器；或将 [deploy/cloudflare-demo](deploy/cloudflare-demo) 部署到你自己的 Cloudflare 账号（本地用 `npx wrangler dev`，托管用 `npx wrangler deploy`）。
 
 ---
 

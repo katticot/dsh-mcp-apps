@@ -19,9 +19,9 @@ Follow-up to the 0.3.0 review — the connectors UI no longer offers actions the
 
 ### Fixed
 
-- **The hosted demo no longer lets one visitor log everyone out.** `POST /admin/revoke-tokens` now requires the client credentials, and the `expire_token` tool revokes only the calling token instead of every token.
+- **The hosted demo no longer lets one visitor log everyone out.** The hosted server drops `POST /admin/revoke-tokens` (its credentials are public), and the `expire_token` tool revokes only the calling token instead of every token. Client credentials are compared in constant time.
 - **Hosted demo sessions survive Durable Object eviction.** The stored `initialize` request is replayed into the rebuilt transport; before, the next call after an idle gap failed with `Server not initialized`.
-- **The hosted demo cleans up after itself.** Unknown session ids no longer create storage (`/connect/complete` returns `404`), idle sessions are deleted after 30 minutes, expired tokens are purged on issue, task `ttl` is enforced, and request bodies are really capped at 1 MiB (`413`, chunked included).
+- **The hosted demo cleans up after itself.** Unknown session ids write no storage (`/mcp` and `/connect/complete` return `404`), a concurrent second `initialize` is refused, idle sessions are deleted after 30 minutes, expired tokens are swept by an alarm and live tokens are capped at 1000 (`503`), task `ttl` is enforced, and request bodies are really capped at 1 MiB (`413`, chunked included).
 - **The test suite no longer collects stale in-repo worktree copies.** `.claude/worktrees/**` held a second copy of this suite, so ~18 spec files ran twice and the reported test count was inflated; `vitest.config.ts` now excludes it.
 
 **Known limitations:** unchanged from 0.3.0.

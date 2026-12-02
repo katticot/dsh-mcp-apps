@@ -13,6 +13,8 @@
  * Deploy:      npx wrangler deploy            (optionally: wrangler secret put CLIENT_SECRET)
  *
  * Env: CLIENT_ID / CLIENT_SECRET (default demo-client / demo-secret — demo only).
+ * Unlike the local server there is no POST /admin/revoke-tokens: with public
+ * credentials it would let any visitor revoke everyone's token.
  */
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js'
 import { AuthDO } from './auth-do.js'
@@ -83,14 +85,26 @@ async function readCapped(request) {
   return raw + decoder.decode()
 }
 
+/** Compares SHA-256 digests in constant time, so timing reveals neither length nor prefix. */
+async function digestEqual(a, b) {
+  const encoder = new TextEncoder()
+  const [x, y] = await Promise.all([a, b].map(value => crypto.subtle.digest('SHA-256', encoder.encode(value))))
+  const left = new Uint8Array(x)
+  const right = new Uint8Array(y)
+  let diff = 0
+  for (let i = 0; i < left.length; i += 1) diff |= left[i] ^ right[i]
+  return diff === 0
+}
+
 /** True when the request carries the configured client credentials (HTTP Basic). */
-function hasClientCredentials(request, env) {
-  const credentials = parseBasicAuth(request.headers.get('authorization'))
-  return (
-    credentials !== undefined &&
-    credentials.clientId === (env.CLIENT_ID || DEFAULT_CLIENT_ID) &&
-    credentials.clientSecret === (env.CLIENT_SECRET || DEFAULT_CLIENT_SECRET)
-  )
+async function hasClientCredentials(request, env) {
+  const credentials = parseBasicAuth(request.headers.get('authorization')) ?? { clientId: '', clientSecret: '' }
+  // Both fields are always compared, so a wrong id and a wrong secret take the same time.
+  const [idOk, secretOk] = await Promise.all([
+    digestEqual(credentials.clientId, env.CLIENT_ID || DEFAULT_CLIENT_ID),
+    digestEqual(credentials.clientSecret, env.CLIENT_SECRET || DEFAULT_CLIENT_SECRET),
+  ])
+  return idOk && secretOk
 }
 
 const basicChallenge = () => sendJson(401, { error: 'invalid_client' }, { 'www-authenticate': 'Basic realm="demo"' })
@@ -138,20 +152,17 @@ async function route(request, env) {
 
   if (path === '/token') {
     if (request.method !== 'POST') return methodNotAllowed('POST')
-    if (!hasClientCredentials(request, env)) return basicChallenge()
+    if (!(await hasClientCredentials(request, env))) return basicChallenge()
     const params = new URLSearchParams(await readCapped(request))
     if (params.get('grant_type') !== 'client_credentials') {
       return sendJson(400, { error: 'unsupported_grant_type' })
     }
-    const issued = await (await auth.fetch('https://auth/__issue', { method: 'POST' })).json()
-    return sendJson(200, issued)
+    const issued = await auth.fetch('https://auth/__issue', { method: 'POST' })
+    return sendJson(issued.status, await issued.json())
   }
 
-  if (path === '/admin/revoke-tokens') {
-    if (request.method !== 'POST') return methodNotAllowed('POST')
-    if (!hasClientCredentials(request, env)) return basicChallenge()
-    return sendJson(200, await (await auth.fetch('https://auth/__revoke', { method: 'POST' })).json())
-  }
+  // No admin revoke route here: the client credentials are public, so anyone
+  // could use it to log every visitor out. `expire_token` revokes the caller's token.
 
   if (path === '/connect') {
     if (request.method !== 'GET') return methodNotAllowed('GET')

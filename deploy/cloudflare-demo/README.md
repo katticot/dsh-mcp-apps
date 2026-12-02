@@ -7,7 +7,7 @@ tokens, a fixed client id/secret, and an in-memory-free but unauthenticated
 `/connect` page.
 
 ```
-src/index.js       fetch handler: well-known metadata, /token, /admin/revoke-tokens,
+src/index.js       fetch handler: well-known metadata, /token,
                    /connect (+ /connect/complete), and /mcp -> session Durable Object
 src/auth-do.js      AuthDO (singleton "demo-auth"): the access-token map
 src/session-do.js   SessionDO (one per mcp-session-id): McpServer + transport,
@@ -27,20 +27,23 @@ each one needs a single, durable owner:
 - **task progress** — `SessionDO` storage plus `alarm()`; a `setTimeout` loop would
   die with its isolate, and `tasks/get` must still answer after eviction
 
-## Sessions, expiry and the admin route
+## Sessions, expiry and revocation
 
 - **Eviction.** A `SessionDO` is evicted when idle, but the SDK transport remembers
   "initialized" only in memory. The raw `initialize` request is stored (`initBody`)
   and replayed into the rebuilt transport on the next request, so a session survives
   eviction. `initBody` also marks that a session exists: a request for an id that
-  never initialized writes nothing, and `/connect/complete` answers `404` for it.
-  A second `initialize` for an existing session is refused with `400`.
+  never initialized writes nothing: `/mcp` answers `404` (`-32001 Session not found`,
+  as the local server does) and `/connect/complete` answers `404`. A second
+  `initialize` for an existing session, including two sent at once, is refused with `400`.
 - **Expiry.** A session with no request for 30 minutes (and no running task) is
   deleted, storage and alarm included (activity is recorded at most once a minute, so up to a minute early); `DELETE /mcp` does the same immediately.
-  Expired tokens are purged whenever a new one is issued, and tasks past their `ttl`
-  are no longer served.
-- **Revocation.** `POST /admin/revoke-tokens` needs the client id/secret as HTTP
-  Basic credentials. The `expire_token` tool revokes only the token that made the call.
+  Expired tokens are swept by an alarm once a minute, and `/token` answers `503` while
+  1000 tokens are live. Tasks past their `ttl` are no longer served.
+- **Revocation.** There is no `POST /admin/revoke-tokens`: the client id/secret are
+  public, so any visitor could use it to log everyone out. The `expire_token` tool
+  revokes only the token that made the call. Client credentials are compared in
+  constant time.
 - **Limits.** Request bodies are capped at 1 MiB (`413`), also for chunked uploads.
   `notified` in the `/connect/complete` reply is `false` when the session was evicted
   and has no live stream to notify.

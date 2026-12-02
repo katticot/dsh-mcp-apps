@@ -53,8 +53,8 @@ const IDLE_MS = 30 * 60_000
 /** `lastSeen` is rewritten at most this often; the idle alarm re-checks, so it may fire up to this early. */
 const TOUCH_EVERY_MS = 60_000
 
-const jsonRpcError = (status, message) =>
-  Response.json({ jsonrpc: '2.0', error: { code: -32000, message }, id: null }, { status })
+const jsonRpcError = (status, id, code, message) =>
+  Response.json({ jsonrpc: '2.0', error: { code, message }, id: id ?? null }, { status })
 
 const text = value => ({ content: [{ type: 'text', text: value }] })
 const errorMessage = error => (error instanceof Error ? error.message : String(error))
@@ -79,6 +79,8 @@ export class SessionDO extends DurableObject {
     this.transport = null
     /** Memoized build, so concurrent first requests build (and replay) once. */
     this.ready = null
+    /** Set while an initialize is in flight, so a concurrent second one is refused before `initBody` is written. */
+    this.initializing = false
     this.lastTouch = 0
     // Built eagerly: `alarm()` runs on fresh instances too, where no request
     // has been served yet, and it needs the task store to advance progress.
@@ -94,23 +96,39 @@ export class SessionDO extends DurableObject {
 
     let raw = ''
     let isInitialize = false
+    let id = null
     if (request.method === 'POST') {
       raw = await request.clone().text()
       try {
-        isInitialize = isInitializeRequest(JSON.parse(raw))
+        const parsed = JSON.parse(raw)
+        isInitialize = isInitializeRequest(parsed)
+        if (parsed && !Array.isArray(parsed) && (typeof parsed.id === 'string' || typeof parsed.id === 'number')) id = parsed.id
       } catch {
         // Not JSON: the transport answers with its own parse error.
       }
     }
 
     const initBody = await this.ctx.storage.get('initBody')
-    if (isInitialize && initBody !== undefined) return jsonRpcError(400, 'Bad Request: session already initialized')
-    if (!isInitialize && initBody === undefined) return jsonRpcError(400, 'Bad Request: Server not initialized')
+    if (isInitialize && (initBody !== undefined || this.initializing)) {
+      return jsonRpcError(400, id, -32000, 'Bad Request: session already initialized')
+    }
+    // Same answer as the local server: an unknown (or deleted) session is 404, which tells the client to start a new one.
+    if (!isInitialize && initBody === undefined) return jsonRpcError(404, id, -32001, 'Session not found')
 
-    const transport = await this.ensure(request.headers.get('x-demo-session-id'), request.headers.get('x-demo-origin'), initBody)
-    const response = await transport.handleRequest(request)
-    if (isInitialize && response.ok) {
-      await this.ctx.storage.put({ initBody: raw, origin: request.headers.get('x-demo-origin') ?? '' })
+    if (isInitialize) this.initializing = true
+    let transport
+    let response
+    try {
+      transport = await this.ensure(request.headers.get('x-demo-session-id'), request.headers.get('x-demo-origin'), initBody)
+      response = await transport.handleRequest(request)
+      if (isInitialize && response.ok) {
+        await this.ctx.storage.put({ initBody: raw, origin: request.headers.get('x-demo-origin') ?? '' })
+      }
+    } catch (error) {
+      console.warn(`session request failed: ${errorMessage(error)}`)
+      return jsonRpcError(500, id, -32603, 'Internal error')
+    } finally {
+      if (isInitialize) this.initializing = false
     }
     // A DELETE (or any close) tore the session down while handling the request:
     // touching now would write `lastSeen` and arm an alarm into the emptied storage.
@@ -269,7 +287,7 @@ export class SessionDO extends DurableObject {
       inputSchema: {},
     }, async (_args, extra) => {
       const token = /^Bearer\s+(.+)$/i.exec(String(extra.requestInfo?.headers?.authorization ?? '').trim())?.[1]
-      if (!token) return text('no bearer token on this request; nothing revoked')
+      if (!token) return { ...text('no bearer token on this request; nothing revoked'), isError: true }
       const auth = this.env.AUTH.get(this.env.AUTH.idFromName('demo-auth'))
       const { revoked } = await (await auth.fetch('https://auth/__revoke', {
         method: 'POST',
