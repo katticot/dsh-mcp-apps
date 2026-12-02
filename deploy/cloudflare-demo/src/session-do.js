@@ -83,6 +83,12 @@ function replayableInitialize(message) {
   })
 }
 
+/** The Accept header the transport requires on a POST; anything else is left to it (406). */
+function acceptsStreamableHttp(request) {
+  const accept = request.headers.get('accept') ?? ''
+  return accept.includes('application/json') && accept.includes('text/event-stream')
+}
+
 const text = value => ({ content: [{ type: 'text', text: value }] })
 const errorMessage = error => (error instanceof Error ? error.message : String(error))
 
@@ -162,8 +168,13 @@ export class SessionDO extends DurableObject {
 
     // Checked here rather than in createTask: the SDK turns an error thrown there into an opaque -32602.
     const messages = Array.isArray(parsed) ? parsed : [parsed]
-    const taskCalls = messages.filter(message => message?.method === 'tools/call' && TASK_TOOLS.has(message.params?.name))
-    if (taskCalls.length > 0) {
+    // Only calls that will create a task take a slot: a task-augmented call, or demo_optional_task
+    // (a plain call to it is polled as a task). The transport's own header checks (Accept) come first.
+    const taskCalls = messages.filter(message =>
+      message?.method === 'tools/call' &&
+      TASK_TOOLS.has(message.params?.name) &&
+      (message.params.task !== undefined || message.params.name === 'demo_optional_task'))
+    if (taskCalls.length > 0 && acceptsStreamableHttp(request)) {
       const full = await this.reserveTaskSlots(taskCalls.length)
       if (full) {
         // A batch is refused whole, with one error per request, so no request in it goes unanswered.
@@ -422,6 +433,8 @@ export class SessionDO extends DurableObject {
    * no await between them, so interleaved calls cannot all see the same free slot.
    */
   async reserveTaskSlots(count) {
+    // Rows past their ttl must not count against the cap; the alarm alone may not sweep them for hours.
+    await this.taskStore.sweepExpired()
     const [running, stored] = await Promise.all([
       this.ctx.storage.list({ prefix: 'progress:', limit: MAX_RUNNING_TASKS }),
       this.ctx.storage.list({ prefix: 'task:', limit: MAX_STORED_TASKS }),
@@ -472,6 +485,11 @@ export class SessionDO extends DurableObject {
   }
 
   async alarm() {
+    // An object without initBody is not a live session (e.g. left from an older version): clear it.
+    if ((await this.ctx.storage.get('initBody')) === undefined) {
+      if (this.transport) return this.expire()
+      return this.teardown()
+    }
     const openedAt = await this.ctx.storage.get('openedAt')
     if (typeof openedAt === 'number' && openedAt + MAX_LIFETIME_MS <= Date.now()) return this.expire()
     await this.taskStore.sweepExpired()

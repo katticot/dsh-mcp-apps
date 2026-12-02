@@ -62,15 +62,17 @@ each one needs a single, durable owner:
 - **Limits.** Request bodies are capped at 1 MiB (`413`), also for chunked uploads,
   and an `initialize` at 8 KiB (`413`); only its `protocolVersion`, `capabilities` and
   `clientInfo` name/version are stored for the replay. With the `RATE_LIMITER`
-  binding (in `wrangler.jsonc`: 30 per minute per IPv4 address or IPv6 /64), `/token`
-  and opening a session answer `429` past the limit. Cloudflare counts this limit per
+  binding (in `wrangler.jsonc`: 30 per minute for each of the two, per IPv4 address or
+  IPv6 /64), `/token` and opening a session answer `429` past the limit. Cloudflare counts this limit per
   location and eventually consistently, so it is approximate. Other calls are not
   rate-limited.
   A session runs at most 5 tasks at once and holds at most 50 (a further task call
   gets a JSON-RPC `-32000` error; a batch containing one is refused whole, with an
-  error for every request in it), and a task step is at least 250 ms. The cap is
-  reserved when a call is admitted, so concurrent calls cannot overrun it; a call that
-  never starts its task frees the slot after 30 s. Each task advances only when its
+  error for every request in it), and a task step is at least 250 ms. Tasks past their
+  `ttl` do not count. A slot is reserved when a call that will create a task (a
+  task-augmented call, or any `demo_optional_task` call) is admitted, so concurrent
+  calls cannot overrun the cap; a call that never starts its task frees the slot after
+  30 s. Requests the transport refuses (e.g. a wrong `Accept`) get its own error first. Each task advances only when its
   own step is due, and a cancelled or finished task frees its slot at once.
   `notified` in the `/connect/complete` reply is `true` only when the client holds an
   open `GET` stream and the notification was sent on it; otherwise (no stream, an
@@ -128,6 +130,10 @@ Then point DSH at `https://<worker-host>/mcp`:
   session whose id it knows. Ids are random UUIDs that only that session's client
   and its `/connect` links carry.
 - No `wrangler.jsonc` route/custom domain; the workers.dev URL is enough for a demo.
+- Upgrading from an earlier deploy: a `SessionDO` without `initBody` clears itself on
+  its next alarm. The old token store (`AuthDO` named `demo-auth`, `tok:*` rows) is
+  no longer addressed; its few rows are harmless and stay until the object is
+  deleted.
 - A visitor can hold up to 30 new sessions a minute per address for up to two hours
   each, and every live session with an open stream or a pending elicitation keeps its
   Durable Object in memory, which the operator pays for. The rate limit and the

@@ -712,6 +712,81 @@ describe('hosted demo limits and flows', () => {
     expect([...storage.data.keys()].filter(k => k.startsWith('progress:'))).toHaveLength(5)
   })
 
+  it('does not count tasks past their ttl against the 50-task cap', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await openSession(env, token)
+    const storage = env.SESSION.storage(sessionId)
+    const longAgo = new Date(Date.now() - 10 * 60_000).toISOString()
+    for (let i = 0; i < 50; i += 1) {
+      await storage.put(`task:old${String(i).padStart(2, '0')}`, { task: { taskId: `old${i}`, status: 'completed', ttl: 1000, createdAt: longAgo } })
+    }
+    const created = await callTool(env, token, sessionId, 'demo_optional_task', 3, { task: { ttl: 60_000 } })
+    expect(created.result.task.taskId).toBeTruthy()
+  })
+
+  it('takes no slot for a task-tool call that creates no task', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await openSession(env, token)
+    // Not task-augmented: the SDK refuses it, so it must not hold a slot.
+    for (let i = 0; i < 6; i += 1) {
+      const refused = await callTool(env, token, sessionId, 'demo_long_task', 10 + i)
+      expect(refused.error ?? refused.result?.isError).toBeTruthy()
+    }
+    expect((await callTool(env, token, sessionId, 'demo_long_task', 20, { task: { ttl: 600_000 } })).result.task.taskId).toBeTruthy()
+  })
+
+  it('frees a slot reserved by a failed task call after 30 s', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await openSession(env, token)
+    // Task-augmented but with invalid arguments: admitted (a slot is reserved), then refused by the SDK.
+    for (let i = 0; i < 5; i += 1) {
+      expect((await callTool(env, token, sessionId, 'demo_long_task', 10 + i, { arguments: { steps: 'x' }, task: { ttl: 600_000 } })).error).toBeTruthy()
+    }
+    expect((await callTool(env, token, sessionId, 'demo_long_task', 20, { task: { ttl: 600_000 } })).error.message).toMatch(/already runs 5/)
+    vi.setSystemTime(Date.now() + 31_000)
+    expect((await callTool(env, token, sessionId, 'demo_long_task', 21, { task: { ttl: 600_000 } })).result.task.taskId).toBeTruthy()
+  })
+
+  it('leaves the Accept check to the transport before the cap', async () => {
+    const env = makeEnv()
+    const token = await issueToken(env)
+    const sessionId = await openSession(env, token)
+    for (let i = 0; i < 5; i += 1) await callTool(env, token, sessionId, 'demo_long_task', 10 + i, { task: { ttl: 600_000 } })
+    const response = await call(env, '/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`, accept: 'text/plain', 'content-type': 'application/json',
+        'mcp-protocol-version': LATEST_PROTOCOL_VERSION, 'mcp-session-id': sessionId,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'demo_long_task', arguments: {}, task: { ttl: 600_000 } } }),
+    })
+    expect(response.status).toBe(406)
+  })
+
+  it('clears an object with no initBody on its alarm, as left by an older version', async () => {
+    const env = makeEnv()
+    const storage = env.SESSION.storage('legacy')
+    await storage.put('task:t1', { task: { taskId: 't1', status: 'completed', ttl: null, createdAt: new Date().toISOString() } })
+    await storage.put('origin', 'https://demo.test')
+    await storage.setAlarm(Date.now())
+    await env.SESSION.instance('legacy').alarm!()
+    expect(storage.data.size).toBe(0)
+    expect(storage.alarm).toBeNull()
+  })
+
+  it('signs with TOKEN_SECRET when it is set, and rejects tokens from the fallback key', async () => {
+    const env = makeEnv({ TOKEN_SECRET: 'operator-secret' })
+    const token = await issueToken(env)
+    expect(await tokens.verifyToken({ TOKEN_SECRET: 'operator-secret' }, token)).toBeTruthy()
+    expect(await tokens.verifyToken({}, token)).toBeUndefined()
+    expect((await mcp(env, token, undefined, INITIALIZE)).status).toBe(200)
+    expect((await mcp(env, await tokens.issueToken({}), undefined, INITIALIZE)).status).toBe(401)
+  })
+
   it('runs demo_optional_task as a task when the call is task-augmented', async () => {
     const env = makeEnv()
     const token = await issueToken(env)
@@ -838,6 +913,7 @@ describe('rate-limit keys', () => {
     expect(clientKey('2001:0DB8:0001:0002:ffff:0:0:2')).toBe('2001:db8:1:2::/64')
     expect(clientKey('2001:db8::1')).toBe('2001:db8:0:0::/64')
     expect(clientKey('::1')).toBe('0:0:0:0::/64')
+    expect(clientKey('::ffff:198.51.100.7')).toBe('198.51.100.7')
   })
 })
 

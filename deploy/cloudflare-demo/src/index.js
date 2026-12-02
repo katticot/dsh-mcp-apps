@@ -131,6 +131,9 @@ async function rateLimited(request, env, action) {
 /** IPv4 as is; IPv6 by its /64 prefix, since one client usually holds a whole /64. */
 export function clientKey(ip) {
   if (!ip.includes(':')) return ip
+  // IPv4-mapped IPv6 (::ffff:1.2.3.4) is an IPv4 client.
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip)
+  if (mapped) return mapped[1]
   const [head, tail = ''] = ip.split('::')
   const left = head ? head.split(':') : []
   const right = tail ? tail.split(':') : []
