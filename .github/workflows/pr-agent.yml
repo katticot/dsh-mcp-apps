@@ -46,15 +46,11 @@ jobs:
             [ -z "$line" ] && continue
             name="${line%%=*}"
             value="${line#*=}"
-            echo "::add-mask::$value"
-            for part in ${name%%.*} $(printf '%s' "$value" | tr '/[],"' ' '); do
-              [ ${#part} -gt 3 ] && [ "$part" != CONFIG ] || continue
-              lower=$(printf '%s' "$part" | tr '[:upper:]' '[:lower:]')
-              upper=$(printf '%s' "$part" | tr '[:lower:]' '[:upper:]')
-              for v in "$part" "$lower" "$upper" "$(printf '%s' "${lower:0:1}" | tr '[:lower:]' '[:upper:]')${lower:1}"; do
-                echo "::add-mask::$v"
-              done
-            done
+            # Mask only secret-bearing values (MISTRAL.KEY); CONFIG.* stays readable so
+            # review logs name the model and effort instead of "model ***".
+            case "${name^^}" in
+              *KEY|*TOKEN|*SECRET|*PASSWORD) echo "::add-mask::$value" ;;
+            esac
             printf '%s\n' "$line" >> "$GITHUB_ENV"
           done <<< "$CFG"
 
