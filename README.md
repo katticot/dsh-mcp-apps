@@ -5,7 +5,7 @@ English | [简体中文](README.zh-CN.md)
 [![npm](https://img.shields.io/npm/v/dsh-mcp-apps.svg?style=flat-square)](https://www.npmjs.com/package/dsh-mcp-apps)
 [![Downloads](https://img.shields.io/npm/dw/dsh-mcp-apps.svg?style=flat-square)](https://www.npmjs.com/package/dsh-mcp-apps)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-blue.svg?style=flat-square&logo=typescript)](https://www.typescriptlang.org/)
-[![React](https://img.shields.io/badge/React-18.3-61dafb.svg?style=flat-square&logo=react)](https://react.dev/)
+[![React](https://img.shields.io/badge/React-19.3-61dafb.svg?style=flat-square&logo=react)](https://react.dev/)
 [![Cordis](https://img.shields.io/badge/Cordis-v4.0-7952b3.svg?style=flat-square)](https://cordis.moe/)
 [![CI](https://github.com/katticot/dsh-mcp-apps/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/katticot/dsh-mcp-apps/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](https://opensource.org/licenses/MIT)
@@ -40,18 +40,18 @@ English | [简体中文](README.zh-CN.md)
 | MCP Tasks (`enableTasks` + cancel) | Yes | No |
 | Per-server app action gating | Yes | N/A |
 | Headless / `tui` profile safe | Yes | Yes |
-| Targets DSH `^0.2.1-rc.5` | Yes | Yes |
+| Targets DSH `^0.2.1-rc.5 \|\| ^0.3.0-rc.4` | Yes | Yes |
 
-Compared against `@deepseek-ai/dsh-mcp-client` `0.2.1-rc.5`, the version matching this plugin's DSH peer range; `0.2.2-rc.5` (npm `next`) has the same gaps. Checked 2026-12-02.
+Compared against `@deepseek-ai/dsh-mcp-client` `0.2.1-rc.5`, the version matching this plugin's DSH 0.2.x peer range; `0.2.2-rc.5` (npm `next`) has the same gaps. Checked 2026-12-02.
 
 ## Requirements
 
 - Node.js `>= 22` and Cordis `>= 4.0.2`
-- DSH matching `^0.2.1-rc.5` (`>=0.2.1-rc.5 <0.3.0`) for `0.2.5+` — web profile required for iframe UI. See [docs/dsh-compatibility.md](docs/dsh-compatibility.md).
+- DSH `^0.2.1-rc.5 || ^0.3.0-rc.4` for `0.2.5+` (built and smoke-tested against `0.3.0-rc.4`; the `0.2.x` range is retained from the previous baseline. DSH `0.3.x` itself requires Node `^24.22.3 || >=26.13.1`) — web profile required for iframe UI. See [docs/dsh-compatibility.md](docs/dsh-compatibility.md).
 
 | `dsh-mcp-apps` | Requires DSH |
 | :--- | :--- |
-| `0.2.5+` | `^0.2.1-rc.5` (`>=0.2.1-rc.5 <0.3.0`) |
+| `0.2.5+` | `^0.2.1-rc.5` (0.2.x) or `^0.3.0-rc.4` (0.3.x) |
 | `0.2.2` – `0.2.4` | `^0.1.7-rc.2` (`>=0.1.7-rc.2 <0.2.0`) |
 | `<= 0.2.1` | `0.1.5-rc.x` |
 
@@ -70,7 +70,7 @@ In DSH Harness, open **Plugins** → **+ Add plugin**, enter `dsh-mcp-apps` (Off
 Or install via the DSH CLI:
 
 ```bash
-pnpm dlx @deepseek-ai/dsh@0.2.1-rc.5 plugin --profile web add dsh-mcp-apps
+pnpm dlx @deepseek-ai/dsh@0.3.0-rc.4 plugin --profile web add dsh-mcp-apps
 ```
 
 `dsh-mcp-apps` is a self-activating DSH bundle (`id: mcp-apps`) — no manual `insert:` entry needed.
@@ -100,7 +100,7 @@ See [docs/configuration.md](docs/configuration.md) for `stdio`, `${VAR}` secrets
 
 ### 3. Run & verify
 
-If you added servers via YAML, restart DSH (`pnpm dlx @deepseek-ai/dsh@0.2.1-rc.5 web`). Then call a tool whose definition declares `_meta.ui.resourceUri` (`ui://...`) — it renders inline with an **Interactive App** badge.
+If you added servers via YAML, restart DSH (`pnpm dlx @deepseek-ai/dsh@0.3.0-rc.4 web`). Then call a tool whose definition declares `_meta.ui.resourceUri` (`ui://...`) — it renders inline with an **Interactive App** badge.
 
 | Elicitation overlay (`form` / `url`) | Server status, tasks & OAuth |
 | :---: | :---: |
@@ -153,8 +153,8 @@ For full internals (CSP synthesis, handshake buffering, tool fingerprinting, ant
 - **`${VAR}` isn't expanding**: `DSH_*`, secret-shaped names (`KEY`/`PASSWORD`/`SECRET`/`TOKEN`), and agent sockets are blocked unless listed in that server's `allowedVars` (YAML only).
 - **App button does nothing**: `allowAppToolCalls` defaults to `'deny'`. Set `'approve'` (requires an active agent turn) or `'allow'` (YAML only).
 - **Remote connection rejected**: Plain `http://` is loopback-only (`localhost`, `127.0.0.1`, `::1`); use `https://` elsewhere.
-- **Duplicate plugin crash on load**: Remove any legacy `- insert:` block for `dsh-mcp-apps` (see [Migrating from 0.2.2 or Earlier](docs/configuration.md#migrating-from-022-or-earlier)) and verify with `pnpm dlx @deepseek-ai/dsh@0.2.1-rc.5 --profile web --dump-config`.
-- **Peer incompatibility error**: `0.2.5+` requires DSH `^0.2.1-rc.5`; match your plugin and DSH versions using the table above.
+- **Duplicate plugin crash on load**: Remove any legacy `- insert:` block for `dsh-mcp-apps` (see [Migrating from 0.2.2 or Earlier](docs/configuration.md#migrating-from-022-or-earlier)) and verify with `pnpm dlx @deepseek-ai/dsh@0.3.0-rc.4 --profile web --dump-config`.
+- **Peer incompatibility error**: `0.2.5+` requires DSH `^0.2.1-rc.5` (0.2.x) or `^0.3.0-rc.4` (0.3.x); match your plugin and DSH versions using the table above.
 - **OAuth popup fails**: sign-in completes against a loopback listener on this machine by default, so it only works from a browser on the DSH host; set `externalUrl` in YAML when using DSH from another device, and keep it reachable by that browser. PKCE verifiers expire after 10 minutes. Clear `~/.dsh/mcp-apps/oauth/<server>.json` if the callback address changed.
 
 ## Development & Testing

@@ -194,5 +194,5 @@ Because `0.2.3+` automatically inserts `id: mcp-apps`, keeping an old `- insert:
 2. Replace it with a bare `- id: mcp-apps` patch (or add remote servers via **Plugins → MCP Servers**).
 3. Verify exactly one `dsh-mcp-apps` row is composed:
    ```bash
-   pnpm dlx @deepseek-ai/dsh@0.2.1-rc.5 --profile web --dump-config
+   pnpm dlx @deepseek-ai/dsh@0.3.0-rc.4 --profile web --dump-config
    ```
