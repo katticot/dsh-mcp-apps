@@ -5,7 +5,7 @@
 [![npm](https://img.shields.io/npm/v/dsh-mcp-apps.svg?style=flat-square)](https://www.npmjs.com/package/dsh-mcp-apps)
 [![Downloads](https://img.shields.io/npm/dw/dsh-mcp-apps.svg?style=flat-square)](https://www.npmjs.com/package/dsh-mcp-apps)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-blue.svg?style=flat-square&logo=typescript)](https://www.typescriptlang.org/)
-[![React](https://img.shields.io/badge/React-18.3-61dafb.svg?style=flat-square&logo=react)](https://react.dev/)
+[![React](https://img.shields.io/badge/React-19.3-61dafb.svg?style=flat-square&logo=react)](https://react.dev/)
 [![Cordis](https://img.shields.io/badge/Cordis-v4.0-7952b3.svg?style=flat-square)](https://cordis.moe/)
 [![CI](https://github.com/katticot/dsh-mcp-apps/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/katticot/dsh-mcp-apps/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](https://opensource.org/licenses/MIT)
@@ -40,18 +40,18 @@
 | MCP Tasks（`enableTasks` + 取消） | 支持 | 不支持 |
 | 按服务器管控应用操作 | 支持 | 不适用 |
 | Headless / `tui` profile 安全 | 支持 | 支持 |
-| 适配 DSH `^0.2.1-rc.5` | 支持 | 支持 |
+| 适配 DSH `^0.2.1-rc.5 \|\| ^0.3.0-rc.4` | 支持 | 支持 |
 
-对比对象为 `@deepseek-ai/dsh-mcp-client` `0.2.1-rc.5`，即与本插件 DSH peer 版本范围相匹配的版本；`0.2.2-rc.5`（npm `next`）同样缺少上述能力。核对日期 2026-12-02。
+对比对象为 `@deepseek-ai/dsh-mcp-client` `0.2.1-rc.5`，即与本插件 DSH 0.2.x peer 版本范围相匹配的版本；`0.2.2-rc.5`（npm `next`）同样缺少上述能力。核对日期 2026-12-02。
 
 ## 环境要求
 
 - Node.js `>= 22`，Cordis `>= 4.0.2`
-- `0.2.5+` 需要 DSH `^0.2.1-rc.5`（`>=0.2.1-rc.5 <0.3.0`）；iframe UI 需使用 `web` profile。详见 [docs/dsh-compatibility.md](docs/dsh-compatibility.md)。
+- `0.2.5+` 需要 DSH `^0.2.1-rc.5 || ^0.3.0-rc.4`（已针对 `0.3.0-rc.4` 构建并跑过 smoke；`0.2.x` 范围沿用上一基线。DSH `0.3.x` 本身要求 Node `^24.22.3 || >=26.13.1`）；iframe UI 需使用 `web` profile。详见 [docs/dsh-compatibility.md](docs/dsh-compatibility.md)。
 
 | `dsh-mcp-apps` | 所需 DSH 版本 |
 | :--- | :--- |
-| `0.2.5+` | `^0.2.1-rc.5`（`>=0.2.1-rc.5 <0.3.0`） |
+| `0.2.5+` | `^0.2.1-rc.5`（0.2.x）或 `^0.3.0-rc.4`（0.3.x） |
 | `0.2.2` – `0.2.4` | `^0.1.7-rc.2`（`>=0.1.7-rc.2 <0.2.0`） |
 | `<= 0.2.1` | `0.1.5-rc.x` |
 
@@ -70,7 +70,7 @@
 也可以通过 DSH CLI 安装：
 
 ```bash
-pnpm dlx @deepseek-ai/dsh@0.2.1-rc.5 plugin --profile web add dsh-mcp-apps
+pnpm dlx @deepseek-ai/dsh@0.3.0-rc.4 plugin --profile web add dsh-mcp-apps
 ```
 
 `dsh-mcp-apps` 是自激活的 DSH bundle（`id: mcp-apps`），无需手动添加 `insert:` 条目。
@@ -100,7 +100,7 @@ pnpm dlx @deepseek-ai/dsh@0.2.1-rc.5 plugin --profile web add dsh-mcp-apps
 
 ### 3. 运行与验证
 
-如果通过 YAML 添加了服务器，请重启 DSH（`pnpm dlx @deepseek-ai/dsh@0.2.1-rc.5 web`）。然后调用一个在定义中声明了 `_meta.ui.resourceUri`（`ui://...`）的工具，它会以 **Interactive App** 标识内联渲染。
+如果通过 YAML 添加了服务器，请重启 DSH（`pnpm dlx @deepseek-ai/dsh@0.3.0-rc.4 web`）。然后调用一个在定义中声明了 `_meta.ui.resourceUri`（`ui://...`）的工具，它会以 **Interactive App** 标识内联渲染。
 
 | Elicitation 浮层（`form` / `url`） | 服务器状态、任务与 OAuth |
 | :---: | :---: |
@@ -153,8 +153,8 @@ flowchart LR
 - **`${VAR}` 没有展开**：`DSH_*`、形似密钥的变量名（`KEY`/`PASSWORD`/`SECRET`/`TOKEN`）以及 agent socket 默认被拦截，除非列在该服务器的 `allowedVars` 中（仅限 YAML）。
 - **应用按钮无反应**：`allowAppToolCalls` 默认为 `'deny'`。设为 `'approve'`（需要有进行中的 agent 回合）或 `'allow'`（仅限 YAML）。
 - **远程连接被拒绝**：明文 `http://` 仅允许回环地址（`localhost`、`127.0.0.1`、`::1`）；其他地址请使用 `https://`。
-- **加载时插件重复导致崩溃**：删除 `dsh-mcp-apps` 遗留的 `- insert:` 块（见[从 0.2.2 或更早版本迁移](docs/configuration.md#migrating-from-022-or-earlier)，英文），并用 `pnpm dlx @deepseek-ai/dsh@0.2.1-rc.5 --profile web --dump-config` 验证。
-- **peer 不兼容错误**：`0.2.5+` 需要 DSH `^0.2.1-rc.5`；请按上方表格匹配插件与 DSH 版本。
+- **加载时插件重复导致崩溃**：删除 `dsh-mcp-apps` 遗留的 `- insert:` 块（见[从 0.2.2 或更早版本迁移](docs/configuration.md#migrating-from-022-or-earlier)，英文），并用 `pnpm dlx @deepseek-ai/dsh@0.3.0-rc.4 --profile web --dump-config` 验证。
+- **peer 不兼容错误**：`0.2.5+` 需要 DSH `^0.2.1-rc.5`（0.2.x）或 `^0.3.0-rc.4`（0.3.x）；请按上方表格匹配插件与 DSH 版本。
 - **OAuth 弹窗失败**：默认情况下登录回调由本机的回环监听器完成，因此只有在 DSH 主机上的浏览器中才能成功；从其他设备使用 DSH 时，请在 YAML 中设置 `externalUrl`，并确保该浏览器能访问它。PKCE verifier 10 分钟后过期。如果回调地址变了，请清除 `~/.dsh/mcp-apps/oauth/<server>.json`。
 
 ## 开发与测试

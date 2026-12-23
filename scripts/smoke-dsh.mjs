@@ -12,6 +12,9 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { startMockLlmServer } from '@deepseek-ai/dsh-llm-mock-server'
 import { chromium } from '@playwright/test'
 
+// Pinned DSH runtime under test; override with DSH_SMOKE_VERSION for another release.
+const DSH_VERSION = process.env.DSH_SMOKE_VERSION || '0.3.0-rc.4'
+
 const repo = path.resolve(import.meta.dirname, '..')
 const tarball = process.argv[2] && path.resolve(process.argv[2])
 if (!tarball) {
@@ -81,7 +84,7 @@ async function appendPluginConfig(defaultTimeoutMs = 30_000) {
 }
 function startDsh(port) {
   const output = createWriteStream(dshLogs, { flags: 'a' })
-  dsh = spawn('pnpm', ['dlx', '@deepseek-ai/dsh@0.2.1-rc.5', 'web', '--no-open', '--port', String(port)], {
+  dsh = spawn('pnpm', ['dlx', `@deepseek-ai/dsh@${DSH_VERSION}`, 'web', '--no-open', '--port', String(port)], {
     cwd: work,
     env: {
       ...process.env,
@@ -232,10 +235,10 @@ try {
   })
 
   const installEnv = { ...process.env, DSH_HOME: dshHome }
-  run('pnpm', ['dlx', '@deepseek-ai/dsh@0.2.1-rc.5', 'plugin', '--profile', 'web', 'add', tarball], { env: installEnv })
-  run('pnpm', ['dlx', '@deepseek-ai/dsh@0.2.1-rc.5', 'plugin', '--profile', 'web', 'add', seedPluginDirectory], { env: installEnv })
+  run('pnpm', ['dlx', `@deepseek-ai/dsh@${DSH_VERSION}`, 'plugin', '--profile', 'web', 'add', tarball], { env: installEnv })
+  run('pnpm', ['dlx', `@deepseek-ai/dsh@${DSH_VERSION}`, 'plugin', '--profile', 'web', 'add', seedPluginDirectory], { env: installEnv })
   await appendPluginConfig()
-  const configDump = spawnSync('pnpm', ['dlx', '@deepseek-ai/dsh@0.2.1-rc.5', '--profile', 'web', '--dump-config'], {
+  const configDump = spawnSync('pnpm', ['dlx', `@deepseek-ai/dsh@${DSH_VERSION}`, '--profile', 'web', '--dump-config'], {
     cwd: work, env: installEnv, encoding: 'utf8',
   })
   if (configDump.status !== 0) throw new Error(`DSH --dump-config failed: ${configDump.stderr}`)
@@ -481,7 +484,7 @@ try {
 
   console.log(JSON.stringify({
     result: 'passed',
-    dshVersion: '0.2.1-rc.5',
+    dshVersion: DSH_VERSION,
     policy,
     installedPackagePath,
     fixtureEvents: await readEvents(),

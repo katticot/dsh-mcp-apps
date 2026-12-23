@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **DSH 0.3.x support.** The `@deepseek-ai/dsh-*` peer ranges are now `^0.2.1-rc.5 || ^0.3.0-rc.4`, so the plugin passes `evaluatePluginCompatibility` on DSH `0.3.0-rc.4` (and later `0.3.x`) while the `0.2.x` range stays admissible. `devDependencies` pin the `0.3.0-rc.4` packages with Cordis `4.2.1` and React `19.3.1` (the shared browser runtime `@deepseek-ai/dsh-client-ui-react` provides), the packaged smoke test runs `@deepseek-ai/dsh@0.3.0-rc.4` (`DSH_SMOKE_VERSION` overrides it), and `tests/dsh-host-contract.spec.ts` provides `connection.authentication` for the new `HostConnectionService(ctx, trustedHosts)` constructor. No host or client production code changed: the plugin already used only the stable Fetch-route and slot surfaces, and the client bundle still externalizes `react` and `react/jsx-runtime` to the host module table.
 - **The hosted demo's access tokens are stateless.** `/token` issues HMAC-signed tokens (`TOKEN_SECRET`) and stores nothing, so one visitor can no longer exhaust a shared token store; only a revoked token is recorded, in its own Durable Object, until it would have expired.
 
 ### Fixed
